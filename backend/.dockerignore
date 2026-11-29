@@ -1,0 +1,14 @@
+# 本地虚拟环境、运行数据与缓存绝不进镜像（数据走数据卷，密钥走环境变量）
+.venv/
+data/
+out/
+.cache/
+.pytest_cache/
+__pycache__/
+*.pyc
+.env
+.env.*
+Dockerfile
+.dockerignore
+samples/_render/
+samples/*.wav

@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Node
+node_modules/
+.next/
+out/
+
+# 环境与密钥
+.env
+.env.local
+.env.*.local
+docker.env
+*.db
+*.sqlite3
+*.key
+*.pem
+
+# 运行时产物
+backend/data/
+backend/out/
+backend/.cache/
+backend/samples/_render/
+backend/samples/*.wav
+frontend/generated-*/
+
+# 桌面版打包产物与本地测试数据
+backend/dist/
+backend/build/
+backend/.desktop_test/
+
+# 编辑器 / 工具
+.zcode/
+.idea/
+.vscode/
+*.log
+
+# 系统
+.DS_Store
+Thumbs.db

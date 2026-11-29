@@ -1,0 +1,47 @@
+course: 计算机网络
+chapter: 第3章 传输层
+courseware: 课件_传输层.pptx
+textbook: 教材_传输层.pdf
+alignment:
+  - section_title: 3.1 传输层概述
+    slide_pages: [2, 3, 4, 5]
+    textbook_start: 3
+    textbook_end: 4
+  - section_title: 3.2 用户数据报协议 UDP
+    slide_pages: [6, 7, 8, 9]
+    textbook_start: 5
+    textbook_end: 7
+  - section_title: 3.3 传输控制协议 TCP
+    slide_pages: [10, 11, 12, 13, 14]
+    textbook_start: 8
+    textbook_end: 11
+  - section_title: 3.4 TCP 连接管理
+    slide_pages: [15, 16, 17, 18, 19, 20, 21]
+    textbook_start: 12
+    textbook_end: 15
+  - section_title: 3.5 TCP 可靠传输的实现
+    slide_pages: [22, 23, 24]
+    textbook_start: 16
+    textbook_end: 18
+  - section_title: 3.6 流量控制与拥塞控制
+    slide_pages: [25, 26, 27, 28, 29, 30]
+    textbook_start: 19
+    textbook_end: 22
+citations:
+  - {node_title: UDP 的特点, textbook_page: 5}
+  - {node_title: UDP 首部格式, textbook_page: 6}
+  - {node_title: 伪首部, textbook_page: 7}
+  - {node_title: TCP 的特点, textbook_page: 8}
+  - {node_title: TCP 报文段首部, textbook_page: 9}
+  - {node_title: 停止等待协议, textbook_page: 10}
+  - {node_title: 滑动窗口, textbook_page: 11}
+  - {node_title: 三次握手, textbook_page: 12}
+  - {node_title: 两次握手, textbook_page: 13}
+  - {node_title: 四次挥手, textbook_page: 14}
+  - {node_title: TIME_WAIT, textbook_page: 15}
+  - {node_title: 超时重传, textbook_page: 17}
+  - {node_title: 选择确认, textbook_page: 18}
+  - {node_title: 流量控制, textbook_page: 19}
+  - {node_title: 慢开始, textbook_page: 20}
+  - {node_title: 快重传, textbook_page: 21}
+  - {node_title: 发送窗口的上限, textbook_page: 22}

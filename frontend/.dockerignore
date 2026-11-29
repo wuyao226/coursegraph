@@ -1,0 +1,16 @@
+node_modules
+.next
+out
+.vercel
+coverage
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+.env
+.env.*
+.git
+Dockerfile
+.dockerignore
+README.md
+AGENTS.md

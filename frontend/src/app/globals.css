@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+/* 设计令牌（GUI.md §1.2）：掌握度四色全局唯一语义 + 品牌青 + 中性色 */
+:root {
+  --background: #f8fafc;
+  --surface: #ffffff;
+  --border: #e2e8f0;
+  --foreground: #1e293b;
+  --muted: #64748b;
+}
+
+.dark {
+  --background: #0f172a;
+  --surface: #1e293b;
+  --border: #334155;
+  --foreground: #e2e8f0;
+  --muted: #94a3b8;
+}
+
+@theme inline {
+  /* 掌握度语义色 */
+  --color-m-gray: #9ca3af;   /* ⚪ 未学 */
+  --color-m-amber: #f59e0b;  /* 🟡 待巩固 */
+  --color-m-red: #ef4444;    /* 🔴 薄弱 */
+  --color-m-green: #10b981;  /* 🟢 已掌握 */
+  /* 品牌与强调 */
+  --color-brand: #0d9488;
+  --color-brand-deep: #0f766e;
+  --color-exam: #dc2626;     /* 高频考点（图标用，与薄弱色点区分） */
+  /* 中性 */
+  --color-bg: var(--background);
+  --color-surface: var(--surface);
+  --color-line: var(--border);
+  --color-ink: var(--foreground);
+  --color-muted: var(--muted);
+}
+
+html {
+  color-scheme: light;
+}
+
+/* 键盘焦点环（GUI §十四：焦点环可见）。写在层外，优先于工具类的 outline-none；鼠标点击不显示。 */
+:focus-visible {
+  outline: 2px solid var(--color-brand);
+  outline-offset: 2px;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+/* KaTeX 行内/块级公式排版 */
+.katex-display {
+  margin: 0.5rem 0;
+  overflow-x: auto;
+}

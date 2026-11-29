@@ -1,0 +1,20 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sse-starlette>=2.0
+SQLAlchemy>=2.0
+pydantic>=2.7
+pydantic-settings>=2.2
+python-pptx>=1.0
+PyMuPDF>=1.24
+Pillow>=10
+httpx>=0.27
+python-multipart>=0.0.9
+reportlab>=4          # 考前急救 PDF 手册
+PyYAML>=6             # golden set 的 YAML 草稿读写
+fonttools>=4.50       # 仅 scripts/make_sample_course.py 等重新生成示例材料时用（PDF 字体子集化）；运行时不需要
+pywin32>=306; sys_platform == "win32"   # Windows 下用 PowerPoint/WPS COM 渲染 slide（可选，缺失时退回 LibreOffice）
+pytest>=8.0
+pytest-asyncio>=0.23
+
+# 可选增强（按需另装）：
+#   pip install -r requirements-asr.txt     课堂录音本地转写（faster-whisper，CPU 即可）

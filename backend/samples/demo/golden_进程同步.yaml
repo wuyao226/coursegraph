@@ -1,0 +1,23 @@
+course: 操作系统
+chapter: 第2章 进程同步
+courseware: 课件_进程同步.pptx
+textbook: 教材_进程同步.pdf
+alignment:
+  - section_title: 2.1 进程同步的基本概念
+    slide_pages: [1, 2, 3]
+    textbook_start: 1
+    textbook_end: 2
+  - section_title: 2.2 信号量机制
+    slide_pages: [4, 5, 6]
+    textbook_start: 3
+    textbook_end: 5
+  - section_title: 2.3 生产者—消费者问题
+    slide_pages: [7, 8]
+    textbook_start: 6
+    textbook_end: 6
+citations:
+  - {node_title: 临界资源, textbook_page: 1}
+  - {node_title: 信号量, textbook_page: 3}
+  - {node_title: P 操作, textbook_page: 4}
+  - {node_title: 用信号量实现互斥, textbook_page: 5}
+  - {node_title: 生产者, textbook_page: 6}

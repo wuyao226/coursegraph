@@ -1,0 +1,78 @@
+# 知脉 CourseGraph · 一条命令起整套服务（P6 · 6.2）
+#
+#   docker compose up --build              首次：构建镜像并启动，打开 http://localhost:3000
+#   docker compose up -d                   之后：后台启动
+#   docker compose down                    停止（数据保留在数据卷里）
+#   docker compose down -v                 停止并清空数据（课程、上传的资料、模型缓存）
+#   docker compose --profile gpu up -d     额外在容器里跑 Ollama（需要 NVIDIA GPU；默认连宿主机上的 Ollama）
+#
+# 模型密钥等配置写在同目录的 docker.env（从 docker.env.example 复制），不要写进本文件。
+
+services:
+  api:
+    build: ./backend
+    image: zhimai/coursegraph-api:dev
+    container_name: zhimai-api
+    env_file:
+      - path: ./docker.env
+        required: false
+    environment:
+      # 容器里的后端监听 8000；浏览器不直连它，只经前端同源代理访问
+      BACKEND_PORT: "8000"
+      # 容器访问宿主机：Docker Desktop 自带 host.docker.internal；原生 Linux 由下面的 extra_hosts 补上
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+    volumes:
+      - zhimai-data:/app/data      # SQLite、上传的资料、教材页缓存、嵌入图、录音转写缓存
+      - zhimai-cache:/app/.cache   # whisper 模型（首次转写时下载，之后离线可用）
+    ports:
+      - "${API_PORT:-8000}:8000"   # 调试或跑脚本时直连后端用；用不到可以删掉这两行
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://api:8000
+    image: zhimai/coursegraph-web:dev
+    container_name: zhimai-web
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ollama:
+    # 可选：把本地模型也放进容器（纯本地档 / 医学隐私层兜底）。只在 --profile gpu 时启动。
+    # 没有独立显卡的机器不要开：模型跑在 CPU 上会非常慢，敏感页会退到纯文本降级。
+    profiles: ["gpu"]
+    image: ollama/ollama:latest
+    container_name: zhimai-ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: 5m
+      OLLAMA_NUM_PARALLEL: "1"
+    volumes:
+      - zhimai-ollama:/root/.ollama
+    expose:
+      - "11434"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  zhimai-data:
+  zhimai-cache:
+  zhimai-ollama:

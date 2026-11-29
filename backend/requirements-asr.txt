@@ -1,0 +1,21 @@
+# 知脉 CourseGraph · 课堂录音本地转写（可选增强；不装也能用已有的转写文件）
+# 安装：cd backend && .venv/Scripts/pip install -r requirements-asr.txt
+# 下面是本机实测跑通的版本（Windows 11 / Python 3.13.7 / 纯 CPU，int8），
+# 新装约 180 MB，不需要 GPU；其余依赖（filelock、fsspec、hf-xet、tqdm 等）由 pip 自动带上。
+#
+# 模型首次转写时自动下载到 backend/.cache/whisper（small 约 480 MB，之后离线可用）。
+# 可选环境变量：
+#   ASR_WHISPER_MODEL  换模型：tiny / base / small（默认）/ medium / large-v3，或本地模型目录
+#   ASR_WHISPER_HINT   提示词（hotwords）。默认给中文带一句「用简体中文转写」，否则 Whisper 输出繁体；置空即关闭
+#   HF_ENDPOINT       自定义 Hugging Face 源；不设时官方源连不上会自动改走镜像 hf-mirror.com
+#   ASR_HF_MIRROR     改镜像地址；设为空字符串即关闭镜像兜底
+#
+# 务必用本文件安装，不要直接 pip install faster-whisper：
+#   faster-whisper 1.2.1 解码音频时调用 av.open(metadata_errors=...)，av 19 起删除了该参数，
+#   直接安装会解析到 av 19.x，模型能下载但一解码音频就报 TypeError。
+faster-whisper==1.2.1
+ctranslate2==4.9.1
+av==18.1.1
+tokenizers==0.23.3
+huggingface-hub==2.4.0
+onnxruntime==1.32.0

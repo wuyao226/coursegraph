@@ -1,0 +1,26 @@
+{
+  "course": "计算机网络",
+  "chapter": "第3章 传输层",
+  "pptx": "ch3_transport.pptx",
+  "pdf": "textbook_cn.pdf",
+  "alignment": [
+    {
+      "section_title": "3.1 UDP",
+      "slide_pages": [2, 3],
+      "textbook_start": 200,
+      "textbook_end": 201
+    },
+    {
+      "section_title": "3.2 TCP",
+      "slide_pages": [4, 5, 6],
+      "textbook_start": 214,
+      "textbook_end": 216
+    }
+  ],
+  "citations": [
+    { "node_title": "UDP特点", "textbook_page": 200 },
+    { "node_title": "UDP校验", "textbook_page": 201 },
+    { "node_title": "TCP三次握手", "textbook_page": 215 },
+    { "node_title": "TCP四次挥手", "textbook_page": 216 }
+  ]
+}
