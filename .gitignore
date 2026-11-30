@@ -13,9 +13,12 @@ out/
 # 环境与密钥
 .env
 .env.local
+.env.*.local
 docker.env
 *.db
 *.sqlite3
+*.key
+*.pem
 
 # 运行时产物
 backend/data/
@@ -29,6 +32,12 @@ frontend/generated-*/
 backend/dist/
 backend/build/
 backend/.desktop_test/
+
+# 编辑器 / 工具
+.zcode/
+.idea/
+.vscode/
+*.log
 
 # 系统
 .DS_Store
