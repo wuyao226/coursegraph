@@ -35,6 +35,7 @@ T = TypeVar("T", bound=BaseModel)
 ROLES: dict[str, tuple[str, float]] = {
     "toc_extract": ("flash", 0.1),     # 教材目录提取（无书签兜底）
     "coarse_align": ("strong", 0.2),   # 粗对齐：判断质量攸关
+    "outline_group": ("flash", 0.0),   # 章以下的「节 → 主题」结构骨架（只排标题层级，不写内容；要稳定）
     "section_synth": ("flash", 0.3),   # 按节合成
     "audit": ("strong", 0.1),          # 语义审计（P1）：强模型，不用另一个 flash（错误相关）
     "slide_extract": ("flash", 0.1),   # 逐页 VLM 提取（P2，走 chat_vision 的 vision 模型）

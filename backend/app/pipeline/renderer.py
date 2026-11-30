@@ -177,6 +177,8 @@ def render_slides(pptx_path: str, course_data_dir: str) -> list[Path] | None:
     缓存认课件指纹而不是课程目录：同一门课换一章、或重传改过的课件时，旧渲染与逐页视觉缓存一并作废
     （否则第二章会直接复用第一章的幻灯片图）。
     """
+    if not Path(pptx_path).is_file():
+        return None  # 课件不存在：别去拉起 Office，会弹出「找不到文件」的模态框把进程挂住
     slides_dir = Path(course_data_dir) / "slides"
     done_marker = slides_dir / ".done"
     sig = courseware_signature(pptx_path)

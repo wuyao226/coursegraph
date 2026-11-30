@@ -83,8 +83,21 @@ def get_insights(course_id: str, db: Session = Depends(get_db)):
         select(KnowledgeNode).where(KnowledgeNode.course_id == course_id)
     ).scalars().all()
     points = [n for n in nodes if n.kind == "point"]
-    sections = [n for n in nodes if n.kind == "section"]
+    chapter_ids = {n.id for n in nodes if n.kind == "chapter"}
+    # 热力图按「最外层节」归集：结构骨架里的节 → 主题 → 小节是嵌套的，
+    # 只有挂章的那一层才是一章里的并列单元（否则主题会显示成空行，章名也会错成主题名）
+    sections = [n for n in nodes if n.kind == "section" and n.parent_id in chapter_ids]
     node_by_id, nearest = _ancestor_lookup(nodes)
+
+    def outermost_section(node_id: str) -> KnowledgeNode | None:
+        sec = nearest(node_id, "section")
+        while sec is not None:
+            parent = node_by_id.get(sec.parent_id)
+            if parent is not None and parent.kind == "section":
+                sec = parent
+                continue
+            return sec if sec.parent_id in chapter_ids else None
+        return None
 
     counts = {"mastered": 0, "reviewing": 0, "weak": 0, "unseen": 0}
     for n in points:
@@ -95,7 +108,7 @@ def get_insights(course_id: str, db: Session = Depends(get_db)):
     # 章节热力（节级四色堆叠）：节子树里的全部知识点（任意深度）
     by_section: dict[str, list[KnowledgeNode]] = {}
     for p in points:
-        sec = nearest(p.id, "section")
+        sec = outermost_section(p.id)
         if sec is not None:
             by_section.setdefault(sec.id, []).append(p)
     sec_stats = []

@@ -39,7 +39,7 @@ from app.models.entities import (
     QuizMessage,
     QuizSession,
 )
-from app.pipeline import gate, pdf_track, pptx_track, renderer, textbook
+from app.pipeline import gate, outline_tree, pdf_track, pptx_track, renderer, textbook
 from app.pipeline.aligner import align_sections, sections_from_plans, sections_from_toc
 from app.schemas.pipeline import MapNode, SectionMap
 from app.pipeline.synthesizer import synthesize_section
@@ -136,6 +136,8 @@ class SectionResult:
     asset_by_ref: dict = field(default_factory=dict)
     node_errors: dict[int, list[str]] = field(default_factory=dict)   # {id(节点): [错误…]}，按节点而不是按标题
     section_error: str = ""
+    plan_idx: int = -1     # 对应哪个初步节（结构骨架里归到哪一支）
+    order: int = -1        # 在 PPT 里的顺序（并发合成完成后按它还原）
 
 
 def start_pipeline(job_id: str) -> asyncio.Task:
@@ -362,6 +364,22 @@ async def _run(job_id: str) -> None:
                     "建议按章/节拆分教材 PDF 再建库，或上传对应课件"
                 )})
             align_detail = f"仅教材：按目录分 {len(sections)} 节"
+        # ---------- 结构骨架（章 → 节 → 主题）：课件目录页 + 一次模型归类 ----------
+        outline = None
+        if has_slides and plans:
+            agenda = pptx_track.detect_agenda(cards)
+            outline = await outline_tree.build_outline(
+                db, job.chapter_name, plans, agenda, toc,
+                on_log=lambda m: ctx.emit("log", {"message": m}),
+            )
+            if outline:
+                ctx.emit("log", {"message": f"结构骨架：{len(outline)} 个节 —— "
+                                            + " / ".join(n.title for n in outline[:10])})
+        # 并发合成完成后要按页码还原顺序；同时记下每节属于哪个初步节（结构骨架用）
+        _order_by_id = {id(s): i for i, s in enumerate(sections)}
+        _plan_by_id = {id(s): (outline_tree.plan_lookup(plans, s.slide_pages) if plans else -1)
+                       for s in sections}
+
         job.alignment = [
             {"title": s.title, "slide_pages": s.slide_pages,
              "textbook_start": s.textbook_start, "textbook_end": s.textbook_end,
@@ -504,14 +522,22 @@ async def _run(job_id: str) -> None:
                     elif logs:
                         ctx.emit("alignment", {"section": section.title, "textbook": "", "status": "repair",
                                                "detail": f"审计改写 {len(logs)} 处（已重过闸门）"})
-                    results.append(SectionResult(section.title, sm, asset_by_ref, node_errors))
+                    results.append(SectionResult(
+                        section.title, sm, asset_by_ref, node_errors,
+                        plan_idx=_plan_by_id.get(id(section), -1),
+                        order=_order_by_id.get(id(section), -1),
+                    ))
                 except Exception as e:  # noqa: BLE001 单节失败留显式的洞，不拖垮整章
                     msg = f"{type(e).__name__}: {str(e)[:200]}"
                     section_errors.append(f"{section.title}：{msg}")
                     ctx.emit("alignment", {"section": section.title, "textbook": "", "status": "pending",
                                            "detail": f"本节合成失败：{msg[:140]}"})
-                    results.append(SectionResult(section.title, SectionMap(section_title=section.title, nodes=[]),
-                                                 asset_by_ref, {}, section_error=msg))
+                    results.append(SectionResult(
+                        section.title, SectionMap(section_title=section.title, nodes=[]),
+                        asset_by_ref, {}, section_error=msg,
+                        plan_idx=_plan_by_id.get(id(section), -1),
+                        order=_order_by_id.get(id(section), -1),
+                    ))
                 async with lock:
                     done_count += 1
                     ctx.stage("synthesize", "running", f"{done_count}/{len(sections)} 节",
@@ -521,15 +547,15 @@ async def _run(job_id: str) -> None:
         await asyncio.gather(*(one_section(s) for s in sections))
         if ctx.cancelled():
             return
-        # 并发合成按完成顺序入列：恢复为 PPT 中的节顺序
-        section_order = {s.title: i for i, s in enumerate(sections)}
-        results.sort(key=lambda r: section_order.get(r.section_title, len(sections)))
+        # 并发合成按完成顺序入列：按页码（order）还原 PPT 顺序（同名的节不会再互相覆盖）
+        results.sort(key=lambda r: r.order if r.order >= 0 else len(sections))
         if section_errors and not any(r.sm.nodes for r in results):
             raise RuntimeError("全部节合成失败：" + "；".join(section_errors[:3]))
 
         learn_total = _count_nodes(results)
         flagged_total = sum(len(r.node_errors) for r in results)
-        ctx.stage("synthesize", "done", f"{len(sections)} 节合成完成", 100)
+        topic_note = f" / {len(outline)} 个结构主题" if outline else ""
+        ctx.stage("synthesize", "done", f"{len(sections)} 节合成完成{topic_note}", 100)
         ctx.stage("gate", "done",
                   f"确定性通过 {learn_total - flagged_total} / 审计改写 {len(audit_logs_all)} / 待人工 {flagged_total}"
                   + (f" / 失败节 {len(section_errors)}" if section_errors else ""),
@@ -543,7 +569,7 @@ async def _run(job_id: str) -> None:
 
         # ---------- ⑥ 入库 + 可选增强 ----------
         ctx.stage("export", "running", "知识树入库…", 50)
-        _rebuild_nodes(db, course, job.chapter_name, results)
+        _rebuild_nodes(db, course, job.chapter_name, results, outline)
         course.chapter = job.chapter_name
         db.commit()
         # 可选增强（P4）：录音挂载与考点加权互不依赖——两次模型调用并发跑，再依次回写
@@ -649,8 +675,10 @@ def _tree_outline(nodes: list[KnowledgeNode]) -> list[tuple[str, list[str]]]:
             out.extend(points_under(n.id))
         return out
 
+    chapter_ids = {n.id for n in nodes if n.kind == "chapter"}
     return [(sec.title, points_under(sec.id)) for sec in sorted(nodes, key=lambda x: x.order_idx)
-            if sec.kind == "section"]
+            if sec.kind == "section"
+            and (sec.parent_id in chapter_ids or (not chapter_ids and sec.parent_id is None))]
 
 
 def _count_nodes(results: list[SectionResult]) -> int:
@@ -714,8 +742,41 @@ def _delete_subtree(db: Session, course_id: str, root_id: str) -> None:
     db.flush()
 
 
-def _rebuild_nodes(db: Session, course: Course, chapter_name: str, results: list[SectionResult]) -> None:
-    """章 → 节 → 知识点入库；同名章替换，其余章保留。待人工确认按节点级错误落库。"""
+def _display_title(title: str) -> str:
+    """节以下的标题去掉「一、」「（三）」「3.1」这类编号：用户手做导图里节以下一律不编号。"""
+    import re as _re
+
+    cleaned = _re.sub(
+        r"^(?:[一二三四五六七八九十]+[、.．]\s*|[（(][一二三四五六七八九十\d]+[）)]\s*|\d+(?:\.\d+)*\s+)",
+        "", (title or "").strip(),
+    ).strip()
+    return cleaned or (title or "").strip()
+
+
+def _same_title(a: str, b: str) -> bool:
+    """节标题比较：忽略编号、标点与空白（「第二节 药物的体内过程」≈「药物的体内过程」）。"""
+    import re as _re
+
+    def norm(t: str) -> str:
+        t = _re.sub(r"^(?:第[一二三四五六七八九十\d]+[章节讲单元]|[一二三四五六七八九十]+[、.．]|"
+                    r"[（(][一二三四五六七八九十\d]+[）)]|\d+(?:\.\d+)*)", "", (t or "").strip())
+        return _re.sub(r"[\s、，,。.．()（）【】\[\]：:\-—_·★☆*]+", "", t).lower()
+
+    return norm(a) == norm(b)
+
+
+def _rebuild_nodes(
+    db: Session,
+    course: Course,
+    chapter_name: str,
+    results: list[SectionResult],
+    outline: list | None = None,
+) -> None:
+    """章 →（节 → 主题）→ 知识点入库；同名章替换，其余章保留。待人工确认按节点级错误落库。
+
+    outline 为 None 时保持原来的两层结构（章 → 节）；给了结构骨架就按「章 → 节 → 主题 → 小节」
+    入库（节节点只是结构层，不参与闸门/审计）。
+    """
     roots = db.execute(
         select(KnowledgeNode).where(
             KnowledgeNode.course_id == course.id, KnowledgeNode.parent_id.is_(None)
@@ -730,18 +791,70 @@ def _rebuild_nodes(db: Session, course: Course, chapter_name: str, results: list
     chapter = KnowledgeNode(course_id=course.id, title=chapter_name[:200], kind="chapter", order_idx=order)
     db.add(chapter)
     db.flush()
-    for idx, res in enumerate(results):
-        failed = bool(res.section_error)
-        section = KnowledgeNode(
-            course_id=course.id, parent_id=chapter.id, order_idx=idx,
-            title=res.section_title[:200], kind="section",
-            pending_review=bool(res.node_errors) or failed,
-            audited=not res.node_errors and not failed,
-            gate_errors=[f"本节合成失败：{res.section_error}"] if failed else [],
-        )
-        db.add(section)
-        db.flush()
-        _insert_children(db, course.id, section.id, res.sm.nodes, res.asset_by_ref, res.node_errors)
+
+    if outline is None:
+        for idx, res in enumerate(results):
+            _insert_section_result(db, course, chapter.id, idx, res)
+        return
+
+    by_plan: dict[int, list[SectionResult]] = {}
+    for r in results:
+        if r.plan_idx >= 0:
+            by_plan.setdefault(r.plan_idx, []).append(r)
+    covered: set[int] = set()
+
+    def walk(items: list, parent_id: str, base: int, depth: int = 0) -> int:
+        idx = base
+        for item in items:
+            owned = [r for p in item.plans for r in by_plan.get(p, [])]
+            covered.update(item.plans)
+            failed = any(r.section_error for r in owned)
+            # 节（depth 0）保留「第X节 …」；节以下按用户导图的习惯去掉「一、」「3.1」这类编号
+            title = item.title if depth == 0 else _display_title(item.title)
+            node = KnowledgeNode(
+                course_id=course.id, parent_id=parent_id, order_idx=idx,
+                title=title[:200], kind="section",
+                pending_review=any(r.node_errors or r.section_error for r in owned),
+                audited=not any(r.node_errors or r.section_error for r in owned),
+                gate_errors=[f"本节合成失败：{r.section_error}" for r in owned if r.section_error] if failed else [],
+            )
+            db.add(node)
+            db.flush()
+            if len(owned) == 1 and _same_title(owned[0].section_title, item.title):
+                # 节点本身就是那一节：合成出来的知识点直接挂在它下面，不再多套一层
+                _insert_children(db, course.id, node.id, owned[0].sm.nodes, owned[0].asset_by_ref,
+                                 owned[0].node_errors)
+            else:
+                for si, res in enumerate(owned):
+                    _insert_section_result(db, course, node.id, si, res, display=_display_title)
+            walk(item.children, node.id, 0, depth + 1)
+            idx += 1
+        return idx
+
+    walk(outline, chapter.id, 0)
+    # 没被结构骨架收进去的节（模型漏归/页面对不上）：留在章下面，别丢内容
+    rest = [r for r in results if r.plan_idx < 0 or r.plan_idx not in covered]
+    base = len(outline)
+    for i, res in enumerate(rest):
+        _insert_section_result(db, course, chapter.id, base + i, res)
+
+
+def _insert_section_result(
+    db: Session, course: Course, parent_id: str, order_idx: int, res: SectionResult,
+    display=None,
+) -> None:
+    failed = bool(res.section_error)
+    title = display(res.section_title) if display else res.section_title
+    section = KnowledgeNode(
+        course_id=course.id, parent_id=parent_id, order_idx=order_idx,
+        title=title[:200], kind="section",
+        pending_review=bool(res.node_errors) or failed,
+        audited=not res.node_errors and not failed,
+        gate_errors=[f"本节合成失败：{res.section_error}"] if failed else [],
+    )
+    db.add(section)
+    db.flush()
+    _insert_children(db, course.id, section.id, res.sm.nodes, res.asset_by_ref, res.node_errors)
 
 
 def _insert_children(

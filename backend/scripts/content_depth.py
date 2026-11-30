@@ -119,7 +119,10 @@ def course_shape(db, course) -> dict:
     for n in sorted(nodes, key=lambda x: x.order_idx):
         kids.setdefault(n.parent_id, []).append(n.id)
     by_id = {n.id: n for n in nodes}
-    sections = [n.id for n in nodes if n.kind == "section"]
+    chapter_ids = {n.id for n in nodes if n.kind == "chapter"}
+    # 只取「最外层节」（挂章的那一层）：结构骨架里的节 → 主题 → 小节是嵌套的，
+    # 把内层节也当根会把同一棵子树重复统计，层数与节点数都会虚高
+    sections = [n.id for n in nodes if n.kind == "section" and n.parent_id in chapter_ids]
     return shape(
         lambda nid: kids.get(nid, []),
         sections or kids.get(None, []),      # 没有节这一层的旧课程：退回章下面的子树

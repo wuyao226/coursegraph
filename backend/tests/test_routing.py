@@ -412,6 +412,8 @@ async def _fake_local(db, system, prompt, schema, *, role="", max_tokens=None):
                 )],
             )],
         )
+    if role == "outline_group":   # 结构骨架：样例课件没有目录页，返回空树 → 退回两层结构
+        return schema.model_validate({"nodes": []})
     if role == "audit":
         return AuditResult(findings=[])
     raise AssertionError(f"未预期的角色 {role}")

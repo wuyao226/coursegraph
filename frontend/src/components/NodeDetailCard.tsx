@@ -235,8 +235,9 @@ export function NodeDetailCard({
   const isExam = node.priority === 1 || labels.includes(EXAM_LABEL);
   const examHints: string[] = node.exam_hints ?? [];
   const hasTextbook = textbookPagesOf(node.sources).length > 0;
-  // 可抽查的是知识点（point，以及旧课程里的 definition / steps / extension）；分类标签和图不行
-  const quizzable = node.kind !== "group" && node.kind !== "figure";
+  // 可抽查的是知识点（point，以及旧课程里的 definition / steps / extension）；分类标签、图和结构层（章/节）不行
+  const quizzable = node.kind !== "group" && node.kind !== "figure"
+    && node.kind !== "section" && node.kind !== "chapter";
 
   return (
     <article className={`flex h-full flex-col gap-3 overflow-y-auto p-4 ${highlighted ? "animate-pulse" : ""}`}>

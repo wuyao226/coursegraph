@@ -196,8 +196,9 @@ export function OutlineTree({
     return tree;
   }, [nodes, query, filter]);
 
+  // 默认展开到第二层：章 → 节 → 主题（结构骨架是嵌套的，只展开一层会把子节藏在折叠里）
   const sectionIds = useMemo(
-    () => nodes.flatMap((ch) => ch.children.map((s) => s.id)),
+    () => nodes.flatMap((ch) => ch.children.flatMap((s) => [s.id, ...s.children.map((x) => x.id)])),
     [nodes]
   );
 
