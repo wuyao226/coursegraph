@@ -136,8 +136,15 @@ class SectionResult:
     asset_by_ref: dict = field(default_factory=dict)
     node_errors: dict[int, list[str]] = field(default_factory=dict)   # {id(节点): [错误…]}，按节点而不是按标题
     section_error: str = ""
-    plan_idx: int = -1     # 对应哪个初步节（结构骨架里归到哪一支）
+    plan_idx: int = -1     # 对应哪个初步节（首个）；入库挂结构骨架时看的是 plan_ids
+    plan_ids: list[int] = field(default_factory=list)   # 课件页落在的全部初步节：对齐模型会把相邻的节并成一节、或把一节拆开
     order: int = -1        # 在 PPT 里的顺序（并发合成完成后按它还原）
+
+    def covered_plans(self) -> list[int]:
+        """这一节覆盖的初步节下标（旧调用方只给了 plan_idx 时按单个算）。"""
+        if self.plan_ids:
+            return list(self.plan_ids)
+        return [self.plan_idx] if self.plan_idx >= 0 else []
 
 
 def start_pipeline(job_id: str) -> asyncio.Task:
@@ -375,10 +382,10 @@ async def _run(job_id: str) -> None:
             if outline:
                 ctx.emit("log", {"message": f"结构骨架：{len(outline)} 个节 —— "
                                             + " / ".join(n.title for n in outline[:10])})
-        # 并发合成完成后要按页码还原顺序；同时记下每节属于哪个初步节（结构骨架用）
+        # 并发合成完成后要按页码还原顺序；同时记下每节覆盖了哪些初步节（结构骨架按它挂）
         _order_by_id = {id(s): i for i, s in enumerate(sections)}
-        _plan_by_id = {id(s): (outline_tree.plan_lookup(plans, s.slide_pages) if plans else -1)
-                       for s in sections}
+        _plans_by_id = {id(s): (outline_tree.plan_spans(plans, s.slide_pages) if plans else [])
+                        for s in sections}
 
         job.alignment = [
             {"title": s.title, "slide_pages": s.slide_pages,
@@ -524,7 +531,7 @@ async def _run(job_id: str) -> None:
                                                "detail": f"审计改写 {len(logs)} 处（已重过闸门）"})
                     results.append(SectionResult(
                         section.title, sm, asset_by_ref, node_errors,
-                        plan_idx=_plan_by_id.get(id(section), -1),
+                        plan_ids=_plans_by_id.get(id(section), []),
                         order=_order_by_id.get(id(section), -1),
                     ))
                 except Exception as e:  # noqa: BLE001 单节失败留显式的洞，不拖垮整章
@@ -535,7 +542,7 @@ async def _run(job_id: str) -> None:
                     results.append(SectionResult(
                         section.title, SectionMap(section_title=section.title, nodes=[]),
                         asset_by_ref, {}, section_error=msg,
-                        plan_idx=_plan_by_id.get(id(section), -1),
+                        plan_ids=_plans_by_id.get(id(section), []),
                         order=_order_by_id.get(id(section), -1),
                     ))
                 async with lock:
@@ -746,8 +753,9 @@ def _display_title(title: str) -> str:
     """节以下的标题去掉「一、」「（三）」「3.1」这类编号：用户手做导图里节以下一律不编号。"""
     import re as _re
 
+    # 编号写法与 pptx_track._number_key 保持一致（「3.1概述」「一）概述」这类不带空格的也要去掉）
     cleaned = _re.sub(
-        r"^(?:[一二三四五六七八九十]+[、.．]\s*|[（(][一二三四五六七八九十\d]+[）)]\s*|\d+(?:\.\d+)*\s+)",
+        r"^(?:[一二三四五六七八九十]+[、.．]\s*|[（(]?[一二三四五六七八九十\d]+[）)]\s*|\d+(?:\.\d+)+\.?\s*)",
         "", (title or "").strip(),
     ).strip()
     return cleaned or (title or "").strip()
@@ -797,17 +805,51 @@ def _rebuild_nodes(
             _insert_section_result(db, course, chapter.id, idx, res)
         return
 
-    by_plan: dict[int, list[SectionResult]] = {}
-    for r in results:
-        if r.plan_idx >= 0:
-            by_plan.setdefault(r.plan_idx, []).append(r)
-    covered: set[int] = set()
+    # 对齐后的节和初步节不是一一对应：对齐模型会把相邻的两个初步节并成一节，也会把一节拆成两节。
+    # 所以每个节按「它的课件页落在哪些初步节」去找归宿——包含这些初步节的最低一层结构节点；
+    # 初步节已经被并到别处的结构节点不再建空壳。
+    parent_of: dict[int, object] = {}
+    items: list = []
 
-    def walk(items: list, parent_id: str, base: int, depth: int = 0) -> int:
-        idx = base
-        for item in items:
-            owned = [r for p in item.plans for r in by_plan.get(p, [])]
-            covered.update(item.plans)
+    def index(nodes: list, parent) -> None:
+        for it in nodes:
+            parent_of[id(it)] = parent
+            items.append(it)
+            index(it.children, it)
+
+    index(outline, None)
+
+    def lca(a, b):
+        chain, cur = set(), a
+        while cur is not None:
+            chain.add(id(cur))
+            cur = parent_of[id(cur)]
+        cur = b
+        while cur is not None and id(cur) not in chain:
+            cur = parent_of[id(cur)]
+        return cur
+
+    anchored: dict[int | None, list[SectionResult]] = {}
+    for r in sorted(results, key=lambda x: x.order if x.order >= 0 else 10 ** 9):
+        cover = set(r.covered_plans())
+        hit = [it for it in items if set(it.plans) & cover]
+        target = hit[0] if hit else None
+        for other in hit[1:]:
+            target = lca(target, other)
+            if target is None:
+                break
+        anchored.setdefault(id(target) if target is not None else None, []).append(r)
+
+    def has_content(item) -> bool:
+        return bool(anchored.get(id(item))) or any(has_content(c) for c in item.children)
+
+    def walk(nodes: list, parent_id: str, base: int, depth: int = 0) -> int:
+        """按结构骨架建节点；返回这一层实际建了的节点数（空壳不计）。"""
+        idx, created = base, 0
+        for item in nodes:
+            if not has_content(item):
+                continue
+            owned = anchored.get(id(item), [])
             failed = any(r.section_error for r in owned)
             # 节（depth 0）保留「第X节 …」；节以下按用户导图的习惯去掉「一、」「3.1」这类编号
             title = item.title if depth == 0 else _display_title(item.title)
@@ -820,23 +862,25 @@ def _rebuild_nodes(
             )
             db.add(node)
             db.flush()
-            if len(owned) == 1 and _same_title(owned[0].section_title, item.title):
-                # 节点本身就是那一节：合成出来的知识点直接挂在它下面，不再多套一层
-                _insert_children(db, course.id, node.id, owned[0].sm.nodes, owned[0].asset_by_ref,
-                                 owned[0].node_errors)
-            else:
-                for si, res in enumerate(owned):
-                    _insert_section_result(db, course, node.id, si, res, display=_display_title)
-            walk(item.children, node.id, 0, depth + 1)
-            idx += 1
-        return idx
+            extra: list[SectionResult] = []
+            for r in owned:
+                if _same_title(r.section_title, item.title):
+                    # 这个节就是本节点：知识点直接挂在它下面，不再套一层同名的子节点
+                    _insert_children(db, course.id, node.id, r.sm.nodes, r.asset_by_ref, r.node_errors)
+                else:
+                    extra.append(r)   # 并进来的节 / 从这里拆出去的节：作为它的子节点
+            for si, res in enumerate(extra):
+                _insert_section_result(db, course, node.id, si, res, display=_display_title)
+            idx += 1 + len(extra)
+            created += 1 + len(extra)
+            # 子结构的序号接在「并进来的节」后面，免得两边都从 0 开始、排序时交错
+            walk(item.children, node.id, len(extra), depth + 1)
+        return created
 
-    walk(outline, chapter.id, 0)
-    # 没被结构骨架收进去的节（模型漏归/页面对不上）：留在章下面，别丢内容
-    rest = [r for r in results if r.plan_idx < 0 or r.plan_idx not in covered]
-    base = len(outline)
-    for i, res in enumerate(rest):
-        _insert_section_result(db, course, chapter.id, base + i, res)
+    top = walk(outline, chapter.id, 0)
+    # 哪个结构节点都放不下的节（课件页跨了两个节）：留在章下面，别丢内容
+    for i, res in enumerate(anchored.get(None, [])):
+        _insert_section_result(db, course, chapter.id, top + i, res, display=_display_title)
 
 
 def _insert_section_result(

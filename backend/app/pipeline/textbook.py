@@ -39,12 +39,37 @@ def _page_file_has_text(path: Path) -> bool:
     return bool(body.split("] ---\n", 1)[-1].strip())
 
 
-def ingest_textbook(course_data_dir: str, pdf_path: str) -> tuple[int, int]:
-    """逐页抽取并缓存。返回 (总页数, 有文本层的页数)。
+def _reset_if_textbook_changed(course_data_dir: str, pdf_path: str) -> None:
+    """换了教材（文件指纹不同）就清掉上一份的页缓存与目录树。
 
-    扫描页（无文本层）先记空缓存；detect_hard_pages 识别后可由 MinerU 重解析
-    （PLAN §4.7：电子文字页 PyMuPDF 毫秒级，硬页面才路由 MinerU，缓存复用）。
+    扫描页的转录正文会在重新入库时被保留（见 ingest_textbook），所以缓存必须认教材文件：
+    否则换一份教材再建库，旧教材的转录会配着新教材的页码进导图，而且不会报错。
     """
+    from app.pipeline.renderer import courseware_signature  # 延迟导入：renderer 较重，这里只用它的指纹函数
+
+    root = textbook_dir(course_data_dir)
+    marker = root / ".pdf.sig"
+    sig = courseware_signature(pdf_path)
+    try:
+        previous = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        previous = ""
+    if previous and previous != sig:
+        import shutil
+
+        shutil.rmtree(root / "pages", ignore_errors=True)
+        (root / "toc.json").unlink(missing_ok=True)
+    (root / "pages").mkdir(parents=True, exist_ok=True)
+    marker.write_text(sig, encoding="utf-8")
+
+
+def ingest_textbook(course_data_dir: str, pdf_path: str) -> tuple[int, int]:
+    """逐页抽取并缓存。返回 (总页数, 有文字层的页数)。
+
+    扫描页（无文字层）先记空缓存，再交给硬页解析：MinerU（本机装了就用）或云端视觉模型逐页转录。
+    同一份教材重新入库时，扫描页上已有的转录正文不会被空串覆盖；换了一份教材则整份缓存作废。
+    """
+    _reset_if_textbook_changed(course_data_dir, pdf_path)
     doc = fitz.open(pdf_path)
     total = len(doc)
     text_pages = 0
@@ -54,7 +79,7 @@ def ingest_textbook(course_data_dir: str, pdf_path: str) -> tuple[int, int]:
             text_pages += 1
         target = _page_file(course_data_dir, i)
         if not text and _page_file_has_text(target):
-            # 扫描页本来就没有文字层；上次云端转录 / MinerU 的成果别在这里被空串覆盖掉
+            # 扫描页本来就没有文字层；同一份教材上次云端转录 / MinerU 的成果别在这里被空串覆盖掉
             continue
         target.write_text(f"--- [PAGE {i}] ---\n{text}", encoding="utf-8")
     doc.close()

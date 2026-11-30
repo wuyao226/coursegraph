@@ -24,9 +24,11 @@ _CHAPTER_TITLE = re.compile(r"^第[一二三四五六七八九十百\d]+章")
 _AGENDA_TITLE = re.compile(r"目\s*录|CONTENTS|内容提要|本章内容", re.I)
 _AGENDA_NOISE = re.compile(r"www\.|rapidppt|^目\s*录|^CONTENTS|THANK|谢谢", re.I)
 _STAR_TAIL = re.compile(r"[\s★☆*＊#＃]+$")
-_DOT_NUM = re.compile(r"^(\d+(?:\.\d+)+)\s")
+# 编号后面不要求空格：「3.1概述」「3.1、概述」「3.1.概述」「一）概述」都是常见的课件写法；
+# 只要求编号后面不再紧跟数字或点（否则「3.14」会被读成 3.1 + 4）
+_DOT_NUM = re.compile(r"^(\d+(?:\.\d+)+)\.?(?![\d.])")
 _CN_NUM = re.compile(r"^([一二三四五六七八九十]+)[、.．]\s*")
-_BRACKET_NUM = re.compile(r"^[（(]([一二三四五六七八九十\d]+)[）)]\s*")
+_BRACKET_NUM = re.compile(r"^[(（]?([一二三四五六七八九十\d]+)[)）]\s*")
 _JIE_NUM = re.compile(r"^(第[一二三四五六七八九十\d]+[节讲单元])\s*")
 
 
@@ -87,18 +89,27 @@ def detect_agenda(cards: list[SlideCard], min_pages: int = 3) -> Agenda | None:
 
     课件常常在每节前放一张目录页；它同时给出本章的主题清单（生成材料里最可靠的层级信息）。
     """
-    groups: dict[tuple[str, ...], list[int]] = {}
+    groups: dict[tuple[str, ...], list[SlideCard]] = {}
     for c in cards:
         sig = _agenda_signature(c)
         if len(sig) < 2:
             continue
-        groups.setdefault(sig, []).append(c.page)
-    # 同一签名出现 ≥min_pages 次才算目录页
-    best = max(((sig, pages) for sig, pages in groups.items() if len(pages) >= min_pages),
-               key=lambda kv: len(kv[1]), default=None)
+        groups.setdefault(sig, []).append(c)
+    # 同一签名出现 ≥min_pages 次、而且**长得像目录页**（标题是「目录 / CONTENTS / 本章内容」的页至少占一半）才算。
+    # 每页要点相同的模板页（「定义 / 分类 / 特点」）也会重复出现，光看要点会把它们当成目录、拿要点当主题。
+    best: tuple[tuple[str, ...], list[SlideCard]] | None = None
+    for sig, cs in groups.items():
+        if len(cs) < min_pages:
+            continue
+        titled = sum(1 for c in cs if _AGENDA_TITLE.search(c.title))
+        if titled == 0 or titled * 2 < len(cs):
+            continue
+        if best is None or len(cs) > len(best[1]):
+            best = (sig, cs)
     if best is None:
         return None
-    sig, pages = best
+    sig, cs = best
+    pages = [c.page for c in cs]
     topics = [_clean_topic(x) for x in sig]
     topics = [t for t in topics if t.title]
     if len(topics) < 2:

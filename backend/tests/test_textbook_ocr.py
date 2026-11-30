@@ -78,3 +78,21 @@ def test_reingest_keeps_ocr_text(tmp_path):
     assert textbook.page_has_text(str(course), 1)
     assert "首过消除" in ocr_file.read_text(encoding="utf-8")
     assert not textbook.page_has_text(str(course), 2)  # 没转录过的页仍然是空缓存
+
+
+def test_switching_textbook_discards_the_previous_books_text(tmp_path):
+    """同一门课换一份教材：上一份教材的转录正文必须清掉，不能配着新教材的页码进导图。"""
+    course = tmp_path / "course"
+    old = _scanned_pdf(tmp_path / "旧版.pdf", pages=2)
+    textbook.ingest_textbook(str(course), str(old))
+    textbook._page_file(str(course), 1).write_text(
+        "--- [PAGE 1] ---\n【旧版教材】第 1 页的云端转录正文", encoding="utf-8"
+    )
+    textbook._page_file(str(course), 2).write_text(
+        "--- [PAGE 2] ---\n【旧版教材】第 2 页的云端转录正文", encoding="utf-8"
+    )
+
+    new = _scanned_pdf(tmp_path / "新版.pdf", pages=3)
+    total, text_pages = textbook.ingest_textbook(str(course), str(new))
+    assert (total, text_pages) == (3, 0)
+    assert not any(textbook.page_has_text(str(course), p) for p in (1, 2, 3))

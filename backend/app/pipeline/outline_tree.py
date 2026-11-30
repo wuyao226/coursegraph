@@ -355,18 +355,19 @@ def _render(nodes: list[OutlineItem], plans: list[SectionPlan]) -> list[str]:
     return out
 
 
-def plan_lookup(plans: list[SectionPlan], slide_pages: list[int]) -> int:
-    """对齐后的节落在哪个初步节：按首页所在的初步节；跨界的按重叠页数取最大。"""
+def plan_spans(plans: list[SectionPlan], slide_pages: list[int]) -> list[int]:
+    """这一节的课件页落在哪些初步节里（下标升序）。
+
+    对齐后的节与初步节不是一一对应：模型会把相邻的两个初步节并成一节、或把一节拆成两节，
+    所以结果是 0 个、1 个或多个。入库时按它找这个节在结构骨架里的位置。
+    """
     if not plans or not slide_pages:
-        return -1
-    first = min(slide_pages)
-    for i, p in enumerate(plans):
-        if p.pages and p.pages[0] <= first <= p.pages[-1]:
-            return i
-    best, best_overlap = -1, 0
+        return []
     pages = set(slide_pages)
-    for i, p in enumerate(plans):
-        overlap = len(pages & set(p.pages))
-        if overlap > best_overlap:
-            best, best_overlap = i, overlap
-    return best
+    return [i for i, p in enumerate(plans) if p.pages and pages & set(p.pages)]
+
+
+def plan_lookup(plans: list[SectionPlan], slide_pages: list[int]) -> int:
+    """对齐后的节落在哪个初步节（取首个）；一个都不落返回 -1。"""
+    spans = plan_spans(plans, slide_pages)
+    return spans[0] if spans else -1

@@ -11,6 +11,7 @@ from app.pipeline.pptx_track import (
     AgendaTopic,
     SectionPlan,
     SlideCard,
+    _number_key,
     detect_agenda,
     split_by_title_numbers,
     split_sections,
@@ -239,3 +240,139 @@ def test_tree_outline_uses_outermost_sections_only():
         KnowledgeNode(id="p", course_id="c", parent_id="topic", title="首过消除", kind="point", order_idx=0),
     ]
     assert runner._tree_outline(nodes) == [("第二节", ["首过消除"])]
+
+
+# ---------- 对齐后的节与初步节不一一对应 ----------
+
+def _aligned(title: str, pages: list[int], plan_ids: list[int], order: int) -> runner.SectionResult:
+    return runner.SectionResult(
+        title, SectionMap(section_title=title, nodes=[_point(f"知识·{title}")]),
+        plan_ids=plan_ids, order=order,
+    )
+
+
+def _outline_fixture() -> list[outline_tree.OutlineItem]:
+    return [
+        outline_tree.OutlineItem("第一节 药物跨膜转运", children=[
+            outline_tree.OutlineItem("药物通过细胞膜的方式", [0]),
+            outline_tree.OutlineItem("影响药物通透细胞膜的因素", [1]),
+        ]),
+        outline_tree.OutlineItem("第二节 药物的体内过程", [2], children=[
+            outline_tree.OutlineItem("一、吸收（absorption）", [3]),
+            outline_tree.OutlineItem("四、排泄（excretion）", [4]),
+            outline_tree.OutlineItem("血药浓度与时间的关系（药-时曲线）", [5]),
+        ]),
+    ]
+
+
+def _tree(db, course_id="c"):
+    nodes = db.execute(select(KnowledgeNode).where(KnowledgeNode.course_id == course_id)).scalars().all()
+    kids: dict = {}
+    for n in nodes:
+        kids.setdefault(n.parent_id, []).append(n)
+    by_title = {n.title: n for n in nodes}
+    return nodes, kids, by_title
+
+
+def test_merged_aligned_section_lands_in_the_lowest_node_without_empty_shell(db):
+    """对齐模型把「药物的体内过程」和「一、吸收」并成一节（P5-7）：并出来的节挂在第二节下面，
+    被并走的「吸收」不再建一个空节。"""
+    course = Course(id="c-merge", name="药理", data_dir="/nonexistent")
+    db.add(course)
+    results = [
+        _aligned("药物通过细胞膜的方式", [1, 2], [0], 0),
+        _aligned("影响药物通透细胞膜的因素", [3, 4], [1], 1),
+        _aligned("药物的体内过程：一、吸收（absorption）", [5, 6, 7], [2, 3], 2),
+        _aligned("排泄（excretion）", [8], [4], 3),
+        _aligned("血药浓度与时间的关系（药-时曲线）", [9, 10], [5], 4),
+        _aligned("药物消除动力学", [11], [5], 5),
+    ]
+    runner._rebuild_nodes(db, course, "第二章", results, _outline_fixture())
+    db.commit()
+    nodes, kids, by_title = _tree(db, "c-merge")
+
+    assert "吸收（absorption）" not in by_title                       # 被并走的初步节：不建空壳
+    merged = by_title["药物的体内过程：一、吸收（absorption）"]
+    sec2 = by_title["第二节 药物的体内过程"]
+    assert merged.parent_id == sec2.id and merged.kind == "section"
+    assert [n.title for n in kids[merged.id]] == ["知识·药物的体内过程：一、吸收（absorption）"]
+    # 第二节下面：并进来的节在前，后面接本来就在这一节里的小节，序号不交错
+    below = sorted(kids[sec2.id], key=lambda n: n.order_idx)
+    assert [n.title for n in below] == ["药物的体内过程：一、吸收（absorption）", "排泄（excretion）",
+                                        "血药浓度与时间的关系（药-时曲线）"]
+    assert [n.order_idx for n in below] == [0, 1, 2]
+    # 任何一层都没有空的结构节点，六个知识点都在
+    assert all(kids.get(n.id) for n in nodes if n.kind == "section")
+    assert sum(1 for n in nodes if n.kind == "point") == 6
+
+
+def test_split_aligned_section_does_not_make_a_same_title_parent_and_child(db):
+    """对齐模型把「血药浓度…」一节拆成两节：同名的那一节的知识点直接挂在这个节点下，
+    只为拆出来的另一节建子节点，不再出现「血药浓度… → 血药浓度…」。"""
+    course = Course(id="c-split", name="药理", data_dir="/nonexistent")
+    db.add(course)
+    results = [
+        _aligned("药物通过细胞膜的方式", [1, 2], [0], 0),
+        _aligned("影响药物通透细胞膜的因素", [3, 4], [1], 1),
+        _aligned("药物的体内过程", [5], [2], 2),
+        _aligned("排泄（excretion）", [8], [4], 3),
+        _aligned("血药浓度与时间的关系（药-时曲线）", [9, 10], [5], 4),
+        _aligned("药物消除动力学", [11], [5], 5),
+    ]
+    runner._rebuild_nodes(db, course, "第二章", results, _outline_fixture())
+    db.commit()
+    _, kids, by_title = _tree(db, "c-split")
+
+    topic = by_title["血药浓度与时间的关系（药-时曲线）"]
+    assert sorted((n.kind, n.title) for n in kids[topic.id]) == [
+        ("point", "知识·血药浓度与时间的关系（药-时曲线）"),
+        ("section", "药物消除动力学"),
+    ]
+    assert kids[by_title["药物消除动力学"].id][0].title == "知识·药物消除动力学"
+    # 「吸收」这一支这次真的没有对齐结果（课件页 6、7 没进任何节）：同样不建空壳
+    assert "吸收（absorption）" not in by_title
+
+
+def test_section_spanning_two_outline_nodes_stays_under_the_chapter(db):
+    """课件页跨了两个节的节，哪个结构节点都放不下：直接留在章下面，不丢内容。"""
+    course = Course(id="c-span", name="药理", data_dir="/nonexistent")
+    db.add(course)
+    results = [_aligned("跨节的总览", [2, 5], [0, 2], 0)]
+    runner._rebuild_nodes(db, course, "第二章", results, _outline_fixture())
+    db.commit()
+    nodes, kids, by_title = _tree(db, "c-span")
+
+    chapter = by_title["第二章"]
+    assert [n.title for n in kids[chapter.id]] == ["跨节的总览"]
+    # 两个结构节点都没分到内容：不建只挂着空壳的「节」
+    assert "第一节 药物跨膜转运" not in by_title and "第二节 药物的体内过程" not in by_title
+    assert by_title["跨节的总览"].kind == "section"
+
+
+# ---------- 编号写法 / 目录页判定 ----------
+
+def test_numbering_without_trailing_space_still_splits():
+    """中文课件常把编号和标题连着写：「2.1概述」「2.2、分布」「2.3．代谢」「一）吸收」。"""
+    cards = [
+        _card(1, "第2章"), _card(2, "2.1概述"), _card(3, "续页"),
+        _card(4, "2.2、分布"), _card(5, "2.3．代谢"), _card(6, "一）吸收"), _card(7, "二）排泄"),
+    ]
+    plans = split_by_title_numbers(cards)
+    assert [p.title for p in plans] == ["2.1概述", "2.2、分布", "2.3．代谢", "一）吸收", "二）排泄"]
+    assert [p.pages for p in plans] == [[1, 2, 3], [4], [5], [6], [7]]
+    # 以数字开头的普通标题不是编号
+    assert _number_key("5G网络") == "" and _number_key("2型糖尿病") == ""
+    # 入库时这些编号同样被去掉（节以下的标题不编号）
+    assert runner._display_title("2.1概述") == "概述"
+    assert runner._display_title("一）吸收") == "吸收"
+    assert runner._display_title("5G网络的关键技术") == "5G网络的关键技术"
+
+
+def test_repeated_bullets_without_a_contents_title_is_not_an_agenda():
+    """要点相同的模板页（定义 / 分类 / 特点）重复出现，不是目录页。"""
+    bullets = ["定义", "分类", "特点"]
+    cards = [_card(p, "举例", bullets) for p in (3, 9, 15)]
+    assert detect_agenda(cards) is None
+    # 标题是「目录」的页只占少数时也不认
+    cards[0] = _card(3, "目  录", bullets)
+    assert detect_agenda(cards) is None
