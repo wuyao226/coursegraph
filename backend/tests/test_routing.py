@@ -85,6 +85,62 @@ class TestThreeRoutes:
             await llm.chat_json(db, "coarse_align", "s", "u", _Out)
         assert len(cloud) == 1 and local.calls == []  # 云端重试耗尽后如实报错，不悄悄换模型
 
+
+class TestThinkingSwitch:
+    """思考型端点（GLM-5）：结构化 JSON 调用默认关掉思考，否则思考 tokens 会把输出预算吃光。
+
+    实测：同一份对齐提示词，glm-5.3 默认 finish=length、正文只剩 1 个字符；关掉 thinking 才拿到完整 JSON。
+    """
+
+    async def test_bigmodel_endpoint_disables_thinking(self, db, no_backoff, monkeypatch):
+        monkeypatch.setattr(llm, "load_llm_config", lambda db: {
+            "base_url": "https://open.bigmodel.cn/api/coding/paas/v4", "api_key": "k",
+            "strong": "glm-5.3", "flash": "glm-5.3-flash", "vision": "",
+        })
+        payloads: list[dict] = []
+
+        async def fake_post(url, headers, payload):
+            payloads.append(copy.deepcopy(payload))
+            return 200, "", {"choices": [{"message": {"content": '{"text": "ok"}'}}]}
+
+        monkeypatch.setattr(llm, "_post", fake_post)
+        _set_mode(db, "cloud_first")
+        assert (await llm.chat_json(db, "coarse_align", "s", "u", _Out)).text == "ok"
+        assert payloads[0]["thinking"] == {"type": "disabled"}
+
+    async def test_other_endpoints_do_not_send_thinking(self, db, no_backoff, monkeypatch):
+        payloads: list[dict] = []
+
+        async def fake_post(url, headers, payload):
+            payloads.append(copy.deepcopy(payload))
+            return 200, "", {"choices": [{"message": {"content": '{"text": "ok"}'}}]}
+
+        monkeypatch.setattr(llm, "_post", fake_post)
+        _set_mode(db, "cloud_first")
+        await llm.chat_json(db, "coarse_align", "s", "u", _Out)
+        assert "thinking" not in payloads[0]
+
+    async def test_endpoint_rejecting_thinking_is_remembered_and_retried_without_it(self, db, no_backoff, monkeypatch):
+        monkeypatch.setattr(llm, "load_llm_config", lambda db: {
+            "base_url": "http://glm-reject.test/v1", "api_key": "k",
+            "strong": "S", "flash": "F", "vision": "",
+        })
+        monkeypatch.setattr(llm, "_thinking_off", lambda cfg, url: True)  # 强制走 thinking 分支
+        payloads: list[dict] = []
+
+        async def fake_post(url, headers, payload):
+            payloads.append(copy.deepcopy(payload))
+            if "thinking" in payload:
+                return 400, '{"error": {"message": "unknown parameter: thinking"}}', {}
+            return 200, "", {"choices": [{"message": {"content": '{"text": "ok"}'}}]}
+
+        monkeypatch.setattr(llm, "_post", fake_post)
+        _set_mode(db, "cloud_first")
+        out = await llm.chat_json(db, "coarse_align", "s", "u", _Out)
+        assert out.text == "ok"
+        assert len(payloads) == 2 and "thinking" not in payloads[1]
+        assert "http://glm-reject.test/v1/chat/completions" in llm._THINKING_BAD  # 记住了，下次直接不传
+
     async def test_cloud_first_happy_path(self, db, no_backoff, local, monkeypatch):
         _set_mode(db, "cloud_first")
         cloud = _cloud(monkeypatch, _OK)

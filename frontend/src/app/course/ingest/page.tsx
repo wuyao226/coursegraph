@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { api, startIngest } from "@/lib/api";
@@ -32,6 +32,30 @@ function IngestInner({ id }: { id: string }) {
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
+
+  // 离开建库页再回来：job_id 原先只存在组件状态里，切页就丢，表单又会回到「没传文件」的样子。
+  // 查一下这门课最近一次任务：还在跑就接上（SSE 从 last_id=0 重放，进度和日志都会补回来）。
+  const { data: currentJob } = useQuery({
+    queryKey: ["currentJob", id],
+    queryFn: () => api.getCurrentJob(id),
+    enabled: !jobId,
+  });
+  useEffect(() => {
+    const j = currentJob?.job;
+    if (!jobId && j && j.status === "running") {
+      setChapter((prev) => prev || j.chapter_name || "");
+      setJobId(j.id);
+    }
+  }, [currentJob, jobId]);
+
+  const reset = () => {
+    setJobId(null);
+    setError("");
+    setPptx(null);
+    setPdf(null);
+    setAudio(null);
+    setFocusFiles([]);
+  };
 
   const { stages: initialStages } = useQuery({
     queryKey: ["job", jobId],
@@ -189,6 +213,14 @@ function IngestInner({ id }: { id: string }) {
                     ⬇ 下载 .xmind
                   </a>
                 </>
+              ) : stream.done ? (
+                <button
+                  type="button"
+                  onClick={reset}
+                  className="rounded border border-line px-4 py-2 text-sm hover:border-brand hover:text-brand"
+                >
+                  {stream.status === "done" ? "建下一章 / 重新建库" : "重新上传建库"}
+                </button>
               ) : (
                 <button
                   type="button"

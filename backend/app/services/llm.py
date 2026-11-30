@@ -49,6 +49,7 @@ ROLES: dict[str, tuple[str, float]] = {
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 _RETRY_STATUS = {429, 500, 502, 503, 504, 529}
 _JSON_MODE_BAD: set[str] = set()  # 拒绝 response_format 的端点（进程内记忆）
+_THINKING_BAD: set[str] = set()   # 不认识 thinking 参数的端点（进程内记忆）
 _NO_VISION = {"", "none", "off", "-"}
 
 CONNECT_TIMEOUT = 10.0          # 建连超时单独设短：端点不通时不必等满 llm_timeout（断网兜底要快）
@@ -317,6 +318,22 @@ def _correction(err: Exception) -> str:
     )
 
 
+def _thinking_off(cfg: dict, url: str) -> bool:
+    """这个端点要不要关掉「思考」。
+
+    思考型端点（GLM-5.x）的思考 tokens 也算进 completion：长提示词下思考会把预算吃光，
+    正文只剩几个字符，JSON 解析必然失败（实测 8192/16384 都截断）。结构化输出用不着思考，
+    所以 auto 档对智谱端点默认关闭；端点在 400 里抱怨 thinking 时退回不传（见 _cloud_json）。
+    """
+    mode = (env_settings.llm_disable_thinking or "auto").strip().lower()
+    if mode in ("off", "false", "0", "no"):
+        return False
+    if mode in ("on", "true", "1", "yes"):
+        return True
+    host = (cfg.get("base_url") or "").lower()
+    return "bigmodel" in host or "zhipu" in host
+
+
 async def _cloud_json(
     db: Session | None, role: str, system: str, user: str, schema: Type[T], max_tokens: int, attempts: int,
 ) -> T:
@@ -343,12 +360,18 @@ async def _cloud_json(
             payload["max_tokens"] = mt
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if _thinking_off(cfg, url) and url not in _THINKING_BAD:
+            payload["thinking"] = {"type": "disabled"}
         status, text, data = await _post(url, headers, payload)
         if status != 200:
             if json_mode and status == 400 and "response_format" in text:
                 _JSON_MODE_BAD.add(url)
                 json_mode = False
                 try_no -= 1  # 端点不支持 JSON 模式：回退后重发，不计入回炉次数
+                continue
+            if status == 400 and "thinking" in text.lower() and url not in _THINKING_BAD:
+                _THINKING_BAD.add(url)   # 端点不认识 thinking：去掉参数重发，不计入回炉次数
+                try_no -= 1
                 continue
             raise LLMHTTPError(f"模型调用失败 HTTP {status}: {text[:300]}", status, text)
         record_usage(data)
@@ -466,6 +489,7 @@ async def chat_vision(
     ]
     mt = _resolve_max_tokens(model, max_tokens)
     last_err: Exception | None = None
+    thinking = _thinking_off(cfg, url) and url not in _THINKING_BAD
     for _ in range(2):
         payload = {
             "model": model,
@@ -474,12 +498,18 @@ async def chat_vision(
         }
         if mt:
             payload["max_tokens"] = mt
+        if thinking:
+            payload["thinking"] = {"type": "disabled"}
         try:
             status, text, data = await _post(url, headers, payload)
         except LLMError as e:
             _note_cloud_failure(mode, e)
             raise
         if status != 200:
+            if status == 400 and thinking and "thinking" in text.lower():
+                _THINKING_BAD.add(url)   # 端点不认识 thinking：去掉参数再来一次
+                thinking = False
+                continue
             err = LLMHTTPError(f"模型调用失败 HTTP {status}: {text[:300]}", status, text)
             _note_cloud_failure(mode, err)
             raise err

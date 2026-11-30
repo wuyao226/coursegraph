@@ -161,6 +161,76 @@ def test_classify_failure():
     assert classify_failure(LLMError("模型调用超时")) == "infra"
 
 
+@pytest.mark.asyncio
+async def test_vision_rate_limit_stops_the_track_early(tmp_path, monkeypatch):
+    """端点限流（智谱 1302）时不要逐页硬试：累计几次就整轨停下，其余页走文本轨。"""
+    from app.pipeline import extract_vision as ev
+    from app.services.llm import LLMHTTPError
+    from app.schemas.pipeline import SlideCard
+
+    calls: list[int] = []
+
+    async def limited(db, role, system, prompt, images, schema, **kw):
+        page = int(prompt.split("这是第 ")[1].split(" 页")[0])
+        calls.append(page)
+        raise LLMHTTPError(
+            "HTTP 429", 429,
+            '{"error":{"code":"1302","message":"您的账户已达到速率限制，请您控制请求频率"}}',
+        )
+
+    monkeypatch.setattr(ev, "chat_vision", limited)
+    monkeypatch.setattr(ev, "SEM_LIMIT", 1)          # 顺序执行，便于数调用次数
+    pngs = []
+    for p in range(1, 13):
+        f = tmp_path / f"slide_{p:02d}.png"
+        Image.new("RGB", (100, 60), "white").save(f)
+        pngs.append(f)
+    cards = [SlideCard(page=p) for p in range(1, 13)]
+    logs: list[str] = []
+    out, disabled = await ev.run_vision_extract(
+        None, pngs, cards, str(tmp_path), on_log=logs.append,
+        cloud_vision=True, local_available=False, routing_mode="cloud_first",
+    )
+    assert out == {}
+    assert "限流" in disabled
+    assert len(calls) == ev._RATE_DISABLE       # 达到阈值就停，不再把后面每一页都撞一遍
+    assert any("提前停止" in m for m in logs)
+
+
+@pytest.mark.asyncio
+async def test_vision_stops_when_job_cancelled(tmp_path, monkeypatch):
+    """点「取消」后视觉轨不再发起新的调用（正在飞的那一页收完即停）。"""
+    from app.pipeline import extract_vision as ev
+    from app.schemas.pipeline import SlideCard
+
+    calls: list[int] = []
+
+    async def ok(db, role, system, prompt, images, schema, **kw):
+        page = int(prompt.split("这是第 ")[1].split(" 页")[0])
+        calls.append(page)
+        return schema.model_validate({"page": page, "title": f"P{page}", "bullets": [], "latex_formulas": [], "figures": []})
+
+    monkeypatch.setattr(ev, "chat_vision", ok)
+    monkeypatch.setattr(ev, "SEM_LIMIT", 1)
+    pngs = []
+    for p in range(1, 9):
+        f = tmp_path / f"slide_{p:02d}.png"
+        Image.new("RGB", (100, 60), "white").save(f)
+        pngs.append(f)
+    cards = [SlideCard(page=p) for p in range(1, 9)]
+    cancelled = {"yes": False}
+
+    def should_cancel() -> bool:
+        return len(calls) >= 2      # 第 2 页完成后用户取消
+
+    out, disabled = await ev.run_vision_extract(
+        None, pngs, cards, str(tmp_path), should_cancel=should_cancel,
+        cloud_vision=True, local_available=False, routing_mode="cloud_first",
+    )
+    assert len(calls) <= 2
+    assert out and disabled == ""
+
+
 def test_detect_hard_pages_and_mineru_probe(tmp_path):
     from app.pipeline import textbook as tb
 

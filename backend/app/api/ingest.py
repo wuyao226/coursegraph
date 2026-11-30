@@ -151,6 +151,37 @@ def job_status(job_id: str, db: Session = Depends(get_db)):
     }
 
 
+@router.get("/courses/{course_id}/ingest/current")
+def current_job(course_id: str, db: Session = Depends(get_db)):
+    """这门课最近一次建库任务（含已结束的）。
+
+    建库页离开再回来时用它接上进度：job_id 原先只存在组件状态里，切页就丢了；
+    任务本身还在后台跑，重新进来要能看到它，而不是回到「没传文件」的空表单。
+    """
+    course = db.get(Course, course_id)
+    if not course:
+        raise HTTPException(404, "课程不存在")
+    job = db.execute(
+        select(IngestJob)
+        .where(IngestJob.course_id == course_id)
+        .order_by(IngestJob.created_at.desc(), IngestJob.id.desc())
+    ).scalars().first()
+    if job is None:
+        return {"job": None}
+    return {
+        "job": {
+            "id": job.id,
+            "course_id": job.course_id,
+            "chapter_name": job.chapter_name,
+            "status": job.status,
+            "stages": job.stages,
+            "total_pages": job.total_pages,
+            "error": job.error,
+            "created_at": job.created_at.isoformat() if job.created_at else None,
+        }
+    }
+
+
 @router.post("/ingest/{job_id}/cancel")
 def cancel_job(job_id: str, db: Session = Depends(get_db)):
     job = db.get(IngestJob, job_id)

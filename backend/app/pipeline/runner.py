@@ -292,7 +292,11 @@ async def _run(job_id: str) -> None:
                     db, slide_pngs, cards, course.data_dir,
                     on_log=lambda m: ctx.emit("log", {"message": m}),
                     course_id=course.id, job_id=job.id,
+                    should_cancel=lambda: ctx.cancelled(),
                 )
+                if ctx.cancelled():
+                    ctx.emit("log", {"message": "已按请求取消：停止视觉轨，后续不再继续"})
+                    return
                 if disabled:
                     ctx.emit("log", {"message": f"视觉模型不可用，已降级为文本轨：{disabled[:140]}"})
                 png_by_page = {int(p.stem.split("_")[-1]): p for p in slide_pngs}

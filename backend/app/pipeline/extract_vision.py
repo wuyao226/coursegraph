@@ -36,6 +36,8 @@ VISION_SYSTEM = (
 
 SEM_LIMIT = 3
 _DISABLE_AFTER = 2  # 无成功先例时，连续 infra 失败达到该次数即整轨降级
+_RATE_DISABLE = 5   # 限流（429）累计达到该次数就整轨停下：继续逐页试只会刷日志、每页白等一次重试
+_RATE_RE = re.compile(r"429|rate.?limit|速率|频率|配额", re.I)
 
 # 基础设施/配置类错误特征（优先判定，避免把配置问题误当成内容拒绝而刷爆人工队列）
 _INFRA_RE = re.compile(
@@ -231,8 +233,13 @@ async def run_vision_extract(
     routing_mode: str | None = None,
     local_available: bool | None = None,
     cloud_vision: bool | None = None,
+    should_cancel=None,
 ) -> tuple[dict[int, VisionSlideCard], str]:
-    """逐页 VLM 提取（五层路由版）。返回 ({page: VisionCard}, 降级原因或空串)。"""
+    """逐页 VLM 提取（五层路由版）。返回 ({page: VisionCard}, 降级原因或空串)。
+
+    should_cancel：用户取消时逐页检查，取消后不再发起新的视觉调用（正在飞的那一页收完即停）。
+    否则 81 页的视觉轨会在点「取消」之后继续跑几分钟，日志里还在刷后面的页。
+    """
     local_ok = bool((await local_vlm.probe(db))["available"]) if db is not None else False
     cloud_ok = bool(load_llm_config(db)["vision"]) if db is not None else False
     if local_available is not None:
@@ -245,7 +252,7 @@ async def run_vision_extract(
 
     text_by_page = {c.page: c for c in cards}
     results: dict[int, VisionSlideCard] = {}
-    state = {"ever_ok": False, "infra": 0, "disabled": "", "queued": 0}
+    state = {"ever_ok": False, "infra": 0, "disabled": "", "queued": 0, "rate": 0}
     sem = asyncio.Semaphore(SEM_LIMIT)
     lock = asyncio.Lock()
 
@@ -254,6 +261,8 @@ async def run_vision_extract(
         async with sem:
             if state["disabled"]:
                 return
+            if should_cancel is not None and should_cancel():
+                return   # 已取消：后面的页不再发起视觉调用
             if (vc := _load_cache(course_data_dir, page)) is not None:
                 results[page] = vc
                 return
@@ -262,17 +271,29 @@ async def run_vision_extract(
                 job_id=job_id, on_log=on_log, routing_mode=mode,
                 local_available=local_ok, cloud_vision=cloud_ok,
             )
+            limited = any(_RATE_RE.search(str(t.get("error") or "")) for t in trace if t.get("error"))
             async with lock:
+                if limited:
+                    state["rate"] += 1
                 if vc is not None:
                     results[page] = vc
                     state["ever_ok"] = True
                 elif outcome == "queued":
                     state["queued"] += 1
-                elif not state["ever_ok"]:
+                elif not state["ever_ok"] and not limited:
                     state["infra"] += 1
                     infra = [t for t in trace if not t.get("ok") and t.get("result") in ("cloud", "local")]
                     if state["infra"] >= _DISABLE_AFTER:
                         state["disabled"] = (infra[-1].get("error") if infra else "视觉模型不可用")
+                if state["rate"] >= _RATE_DISABLE and not state["disabled"]:
+                    state["disabled"] = (
+                        "模型端点限流（429）：视觉轨提前停止，其余页走文本轨；"
+                        "可在设置里换模型或降低并发后重试"
+                    )
+                    if on_log:
+                        on_log(state["disabled"])
+            if limited and state["rate"] < _RATE_DISABLE:
+                await asyncio.sleep(1.2)   # 被限流时放慢一点，别把后面的页也撞上去
 
     await asyncio.gather(*(one(p) for p in slide_pngs))
     return results, state["disabled"]

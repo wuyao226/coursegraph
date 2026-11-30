@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     llm_timeout: float = 300.0
     llm_max_tokens_cap: int = 0          # >0 时把 max_tokens 截到该上限（端点有更小上限时配置）
     llm_omit_max_tokens_match: str = "reasoner"  # 模型名含该子串时不传 max_tokens（推理模型的思考 token 计入上限）
+    # 思考型端点（GLM-5 等）的「思考 tokens」也计入 completion 上限：长提示词下思考会把预算吃光、
+    # 正文只剩几个字符（finish_reason=length），结构化 JSON 直接解析失败。auto = 智谱端点关闭思考，
+    # 其它端点不动；on/off 可强制。端点不认识该参数时自动退回（见 services/llm.py 的 _THINKING_BAD）。
+    llm_disable_thinking: str = "auto"
     strong_supports_vision: bool = False         # 强模型能看图时，语义审计用强模型审原始 slide 图
     textbook_ocr_max_pages: int = 60              # 扫描版教材走云端视觉转录的页数上限（0 = 不限制；MinerU 缺席时兜底）
 

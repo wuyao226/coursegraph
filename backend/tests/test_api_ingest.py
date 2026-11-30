@@ -53,6 +53,29 @@ def test_ingest_requires_at_least_one_file(client):
     assert r.status_code == 400 and "至少上传" in r.json()["detail"]
 
 
+def test_current_job_lets_the_page_reattach_after_navigation(client, tmp_path):
+    """建库页离开再回来：按课程查最近一次任务，就能接上还在跑的进度，而不是回到空表单。"""
+    c, S, started = client
+    pptx, _ = _samples(tmp_path)
+    course = c.post("/api/courses", json={"name": "药理"}).json()
+    assert c.get(f"/api/courses/{course['id']}/ingest/current").json() == {"job": None}
+
+    with open(pptx, "rb") as f:
+        r = c.post(f"/api/courses/{course['id']}/ingest", data={"chapter_name": "第二十六章"},
+                   files={"pptx_file": ("ch.pptx", f)})
+    job_id = r.json()["job_id"]
+    cur = c.get(f"/api/courses/{course['id']}/ingest/current").json()["job"]
+    assert cur["id"] == job_id and cur["status"] == "running" and cur["chapter_name"] == "第二十六章"
+    assert len(cur["stages"]) == 6 and cur["created_at"]
+
+    # 同一门课再建一章：current 指向最新那次
+    with open(pptx, "rb") as f:
+        c.post(f"/api/courses/{course['id']}/ingest", data={"chapter_name": "第二十七章"},
+               files={"pptx_file": ("ch2.pptx", f)})
+    assert c.get(f"/api/courses/{course['id']}/ingest/current").json()["job"]["chapter_name"] == "第二十七章"
+    assert c.get("/api/courses/nope/ingest/current").status_code == 404
+
+
 def test_ingest_accepts_courseware_only(client, tmp_path):
     """只有课件：教材路径留空，任务照常创建（管线走单源模式）。"""
     c, S, started = client

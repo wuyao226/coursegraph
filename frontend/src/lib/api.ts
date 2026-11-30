@@ -116,6 +116,7 @@ export interface JobOut {
   stages: Stage[];
   total_pages: number;
   error: string;
+  created_at?: string | null;
 }
 
 export interface JudgeCard {
@@ -366,6 +367,9 @@ export const api = {
     `${API_BASE}/api/courses/${encodeURIComponent(courseId)}/cram/export/${fmt}?state=${state}`,
   auditLogs: (courseId: string) => request<AuditLog[]>(`/api/courses/${courseId}/audit-logs`),
   getJob: (jobId: string) => request<JobOut>(`/api/ingest/${jobId}`),
+  /** 这门课最近一次建库任务：建库页离开再回来时用它接上还在跑的进度。 */
+  getCurrentJob: (courseId: string) =>
+    request<{ job: JobOut | null }>(`/api/courses/${encodeURIComponent(courseId)}/ingest/current`),
   cancelJob: (jobId: string) =>
     request<{ ok: boolean }>(`/api/ingest/${jobId}/cancel`, { method: "POST" }),
   quizStart: (nodeId: string) =>
