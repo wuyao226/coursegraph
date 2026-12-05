@@ -26,10 +26,11 @@ def summary(course_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/xmind")
-def xmind(course_id: str, include_pending: bool = True, db: Session = Depends(get_db)):
+def xmind(course_id: str, include_pending: bool = True, clean: bool = False, db: Session = Depends(get_db)):
+    """clean=true 下载纯净版：不带来源备注和掌握度标记，排除待确认节点。"""
     course = _course_or_404(course_id, db)
-    data = build_xmind(db, course, include_pending)
-    filename = quote(f"{course.name}-{course.chapter or '知识地图'}.xmind")
+    data = build_xmind(db, course, include_pending, clean=clean)
+    filename = quote(f"{course.name}-{course.chapter or '知识地图'}{'-纯净版' if clean else ''}.xmind")
     return Response(
         content=data,
         media_type="application/vnd.xmind.workbook",

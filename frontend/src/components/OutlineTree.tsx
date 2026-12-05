@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Mastery, OutlineNode } from "@/lib/api";
+import { nodeLabel } from "@/lib/api";
 import { MasteryDot } from "./MasteryBadge";
 
 /** 左栏章节大纲（GUI §5.2）：搜索 + 按掌握度筛选 + 可折叠树 + 图例。 */
@@ -21,8 +22,13 @@ function filterTree(nodes: OutlineNode[], match: (m: Mastery | null) => boolean)
   const out: OutlineNode[] = [];
   for (const n of nodes) {
     const children = filterTree(n.children, match);
+    // 图节点是叶子（图注是细节，不进大纲），原先被当成「没有命中下级的结构层」整行丢掉，
+    // 于是导图里的图在大纲上看不见、也点不开。它跟着上位概念走：上位在它就在，但自己不算命中，
+    // 否则按掌握度筛选时，只挂着图的分支也会被带出来。
+    const figure = n.kind === "figure";
+    const hasMatchedChild = children.some((c) => c.kind !== "figure");
     // 结构层（章/节）在子树有命中时保留；知识点层按自身掌握度过滤
-    if (n.kind === "point" ? match(n.mastery) : children.length > 0) {
+    if (figure || (n.kind === "point" ? match(n.mastery) : hasMatchedChild)) {
       out.push({ ...n, children });
     }
   }
@@ -96,7 +102,7 @@ function Row({
         tabIndex={0}
         onClick={() => {
           if (isBranch) toggle(node.id);
-          if (node.kind === "point") onSelect(node.id);
+          if (node.kind === "point" || node.kind === "figure") onSelect(node.id);
           else {
             // 分类标签：展开它，并选中子树里的第一个知识点（层次导图里标签可以一层套一层）
             const hit = firstPoint(node.children);
@@ -104,7 +110,7 @@ function Row({
           }
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && node.kind === "point") onSelect(node.id);
+          if (e.key === "Enter" && (node.kind === "point" || node.kind === "figure")) onSelect(node.id);
         }}
       >
         {isBranch ? (
@@ -115,7 +121,13 @@ function Row({
           <span className="w-3" />
         )}
         {node.kind === "point" ? <MasteryDot state={node.mastery ?? "unseen"} /> : null}
-        <span className="truncate">{node.title}</span>
+        {/* 纯图子节点没有标题（图挂在它所解释的概念之下）：图标 +「原图」占位，不留空行（见 nodeLabel） */}
+        {node.kind === "figure" ? (
+          <span aria-hidden className="shrink-0 text-xs text-muted">
+            🖼
+          </span>
+        ) : null}
+        <span className="truncate">{nodeLabel(node)}</span>
         {node.priority === 1 ? (
           <span className="text-exam text-xs" title="高频考点">
             🏷
@@ -190,7 +202,7 @@ export function OutlineTree({
       const search = (ns: OutlineNode[]): OutlineNode[] =>
         ns
           .map((n) => ({ ...n, children: search(n.children) }))
-          .filter((n) => n.title.toLowerCase().includes(q) || n.children.length > 0);
+          .filter((n) => nodeLabel(n).toLowerCase().includes(q) || n.children.length > 0);
       tree = search(tree);
     }
     return tree;

@@ -39,6 +39,7 @@ ROLES: dict[str, tuple[str, float]] = {
     "section_synth": ("flash", 0.3),   # 按节合成
     "audit": ("strong", 0.1),          # 语义审计（P1）：强模型，不用另一个 flash（错误相关）
     "slide_extract": ("flash", 0.1),   # 逐页 VLM 提取（P2，走 chat_vision 的 vision 模型）
+    "figure_check": ("flash", 0.0),    # 裁图核验（pipeline/figure_review.py）：看裁图是否完整干净，要稳定不要发挥
     "audio_align": ("flash", 0.2),     # 课堂录音语义对齐（P4）
     "exam_extract": ("strong", 0.2),   # 期末重点/真题 → 目标考点清单（P4）
     "exam_match": ("strong", 0.2),     # 考点清单 × 知识树匹配（P4）
@@ -514,7 +515,14 @@ async def chat_vision(
             _note_cloud_failure(mode, err)
             raise err
         record_usage(data)
-        out = (data["choices"][0]["message"].get("content") or "").strip()
+        choice = data["choices"][0]
+        out = (choice["message"].get("content") or "").strip()
+        if not out and choice.get("finish_reason") == "length":
+            # 思考型模型的思考 token 计入 max_tokens：预算不够时正文一个字都没有（真机实测 deepseek-flash
+            # 给 600 时思考就用掉 600）。照实报出来，不要让它变成一句误导人的「输出解析失败」
+            raise LLMError(
+                f"视觉模型输出被截断（角色 {role}）：max_tokens={mt} 被思考 token 用光，正文为空；请调大这个角色的输出预算"
+            )
         try:
             result = schema.model_validate(extract_json(out))
         except Exception as e:  # noqa: BLE001

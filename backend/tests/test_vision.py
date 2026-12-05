@@ -231,6 +231,82 @@ async def test_vision_stops_when_job_cancelled(tmp_path, monkeypatch):
     assert out and disabled == ""
 
 
+def _slides(tmp_path, pages):
+    from app.schemas.pipeline import SlideCard
+
+    pngs = []
+    for p in pages:
+        f = tmp_path / f"slide_{p:02d}.png"
+        Image.new("RGB", (100, 60), "white").save(f)
+        pngs.append(f)
+    return pngs, [SlideCard(page=p, title=f"第{p}页", bullets=["要点"], notes="讲稿") for p in pages]
+
+
+@pytest.mark.asyncio
+async def test_pages_lost_to_a_transient_failure_are_reread_once(tmp_path, monkeypatch):
+    """覆盖校验（移植自用户的医学导图工作流：任务页逐页对账，不许静默少页）。
+    P2 首轮因超时回退文本轨，模型本身可用（P1、P3 成功）、整轨没降级 → 结束前补读一轮；
+    读到的结果进结果集，页上留下的「图片待人工补充」标记随之撤掉，读全了就不报缺页。"""
+    from app.pipeline import extract_vision as ev
+    from app.services.llm import LLMError
+
+    calls: list[int] = []
+    timed_out: set[int] = set()
+
+    async def flaky(db, role, system, prompt, images, schema, **kw):
+        page = int(prompt.split("这是第 ")[1].split(" 页")[0])
+        calls.append(page)
+        if page == 2 and page not in timed_out:          # 只超时这一次
+            timed_out.add(page)
+            raise LLMError("模型调用超时")
+        return schema.model_validate({"page": page, "title": f"P{page}", "bullets": [], "latex_formulas": [], "figures": []})
+
+    monkeypatch.setattr(ev, "chat_vision", flaky)
+    monkeypatch.setattr(ev, "SEM_LIMIT", 1)              # 顺序执行，便于数调用次数
+    pngs, cards = _slides(tmp_path, (1, 2, 3))
+    logs: list[str] = []
+    out, disabled = await ev.run_vision_extract(
+        None, pngs, cards, str(tmp_path), on_log=logs.append,
+        cloud_vision=True, local_available=False, routing_mode="cloud_first",
+    )
+    assert set(out) == {1, 2, 3} and disabled == ""
+    assert calls == [1, 2, 3, 2]                          # 首轮每页一次，只有 P2 补读
+    assert any("补读一轮" in m and "P2" in m for m in logs)
+    assert not any("视觉轨对账" in m for m in logs)      # 读全了就不报缺页
+    assert cards[1].notes == "讲稿"                       # 读到了就不再标「图片待人工补充」
+    assert out[2].page == 2 and (tmp_path / "vision" / "page_02.json").exists()   # 补读结果也进页级缓存
+
+
+@pytest.mark.asyncio
+async def test_pages_never_read_are_accounted_for_at_the_end(tmp_path, monkeypatch):
+    """补读仍失败：结束时逐页对账（读全了几页、哪几页没读到），页上保留降级标记，这些页只按文字层处理。"""
+    from app.pipeline import extract_vision as ev
+    from app.services.llm import LLMError
+
+    calls: list[int] = []
+
+    async def always_slow(db, role, system, prompt, images, schema, **kw):
+        page = int(prompt.split("这是第 ")[1].split(" 页")[0])
+        calls.append(page)
+        if page == 2:
+            raise LLMError("模型调用超时")
+        return schema.model_validate({"page": page, "title": f"P{page}", "bullets": [], "latex_formulas": [], "figures": []})
+
+    monkeypatch.setattr(ev, "chat_vision", always_slow)
+    monkeypatch.setattr(ev, "SEM_LIMIT", 1)
+    pngs, cards = _slides(tmp_path, (1, 2, 3))
+    logs: list[str] = []
+    out, disabled = await ev.run_vision_extract(
+        None, pngs, cards, str(tmp_path), on_log=logs.append,
+        cloud_vision=True, local_available=False, routing_mode="cloud_first",
+    )
+    assert set(out) == {1, 3} and disabled == ""          # 有成功先例：整轨不降级
+    assert calls == [1, 2, 3, 2]                          # 补读只补一轮，不无限重试
+    assert cards[1].notes.endswith("[图片待人工补充]") and cards[0].notes == "讲稿"
+    assert any("视觉轨对账：2/3 页有视觉理解；1 页没有（P2）" in m for m in logs)
+    assert any("视觉轨对账" in m and "只按文字层处理" in m for m in logs)
+
+
 def test_detect_hard_pages_and_mineru_probe(tmp_path):
     from app.pipeline import textbook as tb
 

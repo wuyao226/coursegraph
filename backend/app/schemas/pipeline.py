@@ -8,7 +8,7 @@
 import re
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # 来源纯度正则：来源：PPT P18 | 教材第3章 P214-216 | 录音 41:20 | 录音 01:33-02:39
 _SOURCE_PART = (
@@ -80,6 +80,41 @@ class VisionFigure(BaseModel):
     desc: str = ""
     bbox: list[float] = Field(default_factory=list)   # [x1,y1,x2,y2] 归一化 0~1
     is_diagram: bool = True                           # 流程图/原理图（值得裁剪嵌入）
+    kind: str = ""                                    # mechanism/curve/structure/flow/table/chart/photo/decoration
+
+
+_FLAG_TRUE = {"ok", "yes", "true", "y", "1", "good", "pass", "是", "合格", "完整", "干净", "清晰"}
+_FLAG_FALSE = {"no", "false", "n", "0", "bad", "fail", "否", "不合格", "不完整", "不干净", "不清晰"}
+
+
+class FigureCheck(BaseModel):
+    """裁图核验（pipeline/figure_review.py）：视觉模型回看一眼裁出来的图，判定能不能进导图。"""
+    complete: bool = True         # 图形主体完整，没有被裁掉一截
+    clean: bool = True            # 不带幻灯片标题栏、页脚、页码或旁边的无关文字
+    legible: bool = True          # 图里的文字和线条看得清
+    verdict: Literal["ok", "recrop", "drop"] = "ok"
+    bbox_fixed: list[float] = Field(default_factory=list)   # verdict=recrop 时的修正框，相对这张裁图自身（见 figure_review.py）
+    reason: str = ""
+
+    @field_validator("complete", "clean", "legible", mode="before")
+    @classmethod
+    def _flag_words(cls, v):
+        """三项判断不一定按 JSON 布尔回答：本地 qwen2.5vl:3b 实测把三项都写成 "ok"（真机 14 张裁图无一例外），
+        严格校验会让每一次核验都失败——纯本地档下裁图核验形同虚设。认得出的说法照单全收；
+        认不出的照旧报错（调用方按「没核验上」处理，图仍然保留）。"""
+        if isinstance(v, str):
+            word = v.strip().lower()
+            if word in _FLAG_TRUE:
+                return True
+            if word in _FLAG_FALSE:
+                return False
+            raise ValueError(f"认不出的判断：{v!r}")
+        return v
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _verdict_word(cls, v):
+        return v.strip().lower() if isinstance(v, str) else v
 
 
 class VisionSlideCard(BaseModel):

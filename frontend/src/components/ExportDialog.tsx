@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 
@@ -14,6 +14,8 @@ export function ExportDialog({
   open: boolean;
   onClose: () => void;
 }) {
+  // 纯净版：不带来源备注和掌握度标记，和手做的导图一个样子（页码溯源仍在 Web 里，不丢）
+  const [clean, setClean] = useState(false);
   const { data: summary } = useQuery({
     queryKey: ["export-summary", courseId],
     queryFn: () => api.exportSummary(courseId),
@@ -53,16 +55,32 @@ export function ExportDialog({
             ⚠ 待人工确认：{summary?.pending ?? "…"} 个
           </li>
         </ul>
+        <label className="mb-4 flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={clean}
+            onChange={(e) => setClean(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            纯净版
+            <span className="block text-xs text-muted">
+              不带来源备注和掌握度标记，和手做的导图一个样子；待确认的节点不导出
+            </span>
+          </span>
+        </label>
         {hasPending ? (
           <div className="mb-4 flex flex-col gap-2">
+            {clean ? null : (
+              <a
+                href={api.exportUrl(courseId, "xmind", true)}
+                className="rounded bg-brand px-3 py-2 text-center text-sm text-white hover:bg-brand-deep"
+              >
+                导出（待确认节点标 ⚠）
+              </a>
+            )}
             <a
-              href={api.exportUrl(courseId, "xmind", true)}
-              className="rounded bg-brand px-3 py-2 text-center text-sm text-white hover:bg-brand-deep"
-            >
-              导出（待确认节点标 ⚠）
-            </a>
-            <a
-              href={api.exportUrl(courseId, "xmind", false)}
+              href={api.exportUrl(courseId, "xmind", false, clean)}
               className="rounded border border-line px-3 py-2 text-center text-sm hover:border-brand hover:text-brand"
             >
               导出（排除待确认节点）
@@ -70,10 +88,10 @@ export function ExportDialog({
           </div>
         ) : (
           <a
-            href={api.exportUrl(courseId, "xmind")}
+            href={api.exportUrl(courseId, "xmind", true, clean)}
             className="mb-4 block rounded bg-brand px-3 py-2 text-center text-sm text-white hover:bg-brand-deep"
           >
-            ⬇ 下载 .xmind
+            {clean ? "⬇ 下载纯净版 .xmind" : "⬇ 下载 .xmind"}
           </a>
         )}
         <div className="mb-4 flex gap-2 text-sm">
@@ -92,7 +110,9 @@ export function ExportDialog({
         </div>
         <p className="rounded bg-bg p-2.5 text-xs leading-relaxed text-muted">
           已下载「{course?.name ?? "课程"}」快照。用 XMind 打开即可浏览/标注；
-          掌握度以 Web 为准（红黄绿已烘焙为标记），复习后重新导出可刷新导图颜色。
+          {clean
+            ? "纯净版不带来源备注与掌握度标记；页码和掌握度仍在网页里，随时可以再导出带标记的版本。"
+            : "掌握度以 Web 为准（红黄绿已烘焙为标记），复习后重新导出可刷新导图颜色。"}
         </p>
         <button
           type="button"

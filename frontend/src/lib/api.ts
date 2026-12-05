@@ -73,6 +73,11 @@ export interface NodeOut {
   children: NodeOut[];
 }
 
+/** 节点在大纲、详情卡里显示的名字。纯图子节点没有标题（图挂在它所解释的概念之下），显示「原图」，不留空行。 */
+export function nodeLabel(node: Pick<NodeOut, "title" | "kind">): string {
+  return node.title || (node.kind === "figure" ? "原图" : "");
+}
+
 export interface ReviewItem {
   id: number;
   course_id: string;
@@ -387,8 +392,16 @@ export const api = {
     request<{ total: number; passed: number; pending: number }>(
       `/api/courses/${courseId}/export/summary`
     ),
-  exportUrl: (courseId: string, fmt: "xmind" | "markdown" | "opml", includePending = true) =>
-    `${API_BASE}/api/courses/${courseId}/export/${fmt}?include_pending=${includePending}`,
+  /** clean：纯净版 .xmind——不带来源备注和掌握度标记，排除待确认节点（只对 xmind 有意义）。 */
+  exportUrl: (
+    courseId: string,
+    fmt: "xmind" | "markdown" | "opml",
+    includePending = true,
+    clean = false
+  ) =>
+    `${API_BASE}/api/courses/${courseId}/export/${fmt}?include_pending=${includePending}${
+      clean ? "&clean=true" : ""
+    }`,
   getSettings: () => request<SettingsOut>("/api/settings"),
   putSettings: (body: SettingsIn) =>
     request<SettingsOut>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),

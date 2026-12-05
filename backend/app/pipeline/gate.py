@@ -182,6 +182,11 @@ def _own_errors(
         errors.append(
             f"[{here}] 标题超长（{len(node.title)}>{title_limit}）：一个节点只写一条信息，其余内容拆成子节点"
         )
+    # 图的形态（对照用户手做的导图：首选「概念 → 纯图子节点」，图是补充不是替代）
+    if node.kind == "figure" and not node.image_ref:
+        errors.append(f"[{here}] 图节点没有选 image_ref：只能从本节图资产清单里选，没有合适的图就不要建图节点")
+    elif node.kind != "figure" and not (node.title or "").strip():
+        errors.append(f"[{here}] 节点没有标题（只有带 image_ref 的纯图子节点可以不写标题）")
     if len(node.content) > MAX_CONTENT_LEN:
         errors.append(f"[{here}] 内容超长（{len(node.content)}>{MAX_CONTENT_LEN}）")
     if len(node.children) > MAX_CHILDREN:
@@ -221,6 +226,27 @@ def node_errors(
     )
 
 
+def bare_image_has_no_concept_parent(child_kind: str, child_title: str,
+                                     parent_kind: str | None, parent_title: str) -> bool:
+    """纯图子节点（没有标题的 figure）是不是没挂在带标题的概念之下——图是补充，不能没有文字上下文。
+    parent_kind 为 None 表示直接挂在节下面。闸门的回炉信息和入库后的全量终检（quality/final_check.py）
+    共用这一条判定：两处各写一份时，终检漏掉了「直接挂在节根下」这一种。"""
+    return child_kind == "figure" and not (child_title or "").strip() and (
+        parent_kind is None or parent_kind == "figure" or not (parent_title or "").strip()
+    )
+
+
+def _bare_image_error(child: MapNode, parent: MapNode | None) -> str | None:
+    """回炉信息：纯图子节点挂错了位置时说清错在哪（判定见 bare_image_has_no_concept_parent）。"""
+    if not bare_image_has_no_concept_parent(
+        child.kind, child.title, parent.kind if parent else None, parent.title if parent else ""
+    ):
+        return None
+    if parent is None:
+        return "纯图节点不能直接挂在节下面：挂在它所解释的概念节点之下"
+    return "纯图节点必须挂在带标题的概念之下（不能挂在另一个图节点或没有标题的节点下）"
+
+
 def validate_node(
     node: MapNode,
     valid_ppt_pages: set[int],
@@ -242,6 +268,8 @@ def validate_node(
         needs_audit, tb_pages_by_page, section_tb_range, ppt_text_by_page,
     ))
     for i, child in enumerate(node.children):
+        if msg := _bare_image_error(child, node):
+            errors.append(f"[{here}/{i + 1}.{child.title or '图'}] {msg}")
         errors.extend(validate_node(
             child, valid_ppt_pages, total_textbook_pages, f"{here}/{i + 1}.{child.title}",
             textbook_text, needs_audit, tb_pages_by_page, section_tb_range, ppt_text_by_page, depth + 1,
@@ -269,6 +297,8 @@ def validate_section_map(
     if len(nodes) > MAX_CHILDREN:
         errors.append(f"[节根] 知识点过多（{len(nodes)}>{MAX_CHILDREN}）")
     for i, n in enumerate(nodes):
+        if msg := _bare_image_error(n, None):
+            errors.append(f"[{i + 1}.{n.title or '图'}] {msg}")
         if require_textbook_source and (msg := _missing_textbook_source(n, section_tb_range)):
             errors.append(f"[{i + 1}.{n.title}] {msg}")
         errors.extend(validate_node(
@@ -302,17 +332,19 @@ def collect_node_errors(
     """
     by_node: dict[int, list[str]] = {}
 
-    def walk(n: MapNode) -> None:
+    def walk(n: MapNode, parent: MapNode | None) -> None:
+        if msg := _bare_image_error(n, parent):
+            by_node.setdefault(id(n), []).append(msg)
         if errs := node_errors(n, valid_ppt_pages, total_textbook_pages, textbook_text,
                                tb_pages_by_page, section_tb_range, ppt_text_by_page):
             by_node.setdefault(id(n), []).extend(errs)
         for c in n.children:
-            walk(c)
+            walk(c, n)
 
     for n in nodes:
         if require_textbook_source and (msg := _missing_textbook_source(n, section_tb_range)):
             by_node.setdefault(id(n), []).append(msg)
-        walk(n)
+        walk(n, None)
     return by_node
 
 

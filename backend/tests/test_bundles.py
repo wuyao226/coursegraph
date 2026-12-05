@@ -28,7 +28,9 @@ from app.models.entities import (
 )
 from app.services import bundles
 
-NOW = datetime(2026, 11, 26, 8, 0, tzinfo=timezone.utc)
+# 用当前时刻而不是写死的日期：遗忘衰减窗口是 7 天，写死 2026-11-26 的测试从 12-03 起就会把
+# 「已掌握」正常降成「待巩固」而失败（定时炸弹）。各条记录的时间戳用同一时刻，便于排序断言。
+NOW = datetime.now(timezone.utc)
 LEARNING_FILES = [   # 进包的课程数据（相对课程数据目录）
     "audio/transcript.json",
     "resources/ppt_p05_fig1.png",

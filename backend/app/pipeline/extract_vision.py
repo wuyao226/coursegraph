@@ -30,12 +30,15 @@ VISION_SYSTEM = (
     "- title：本页主旨标题；bullets：页面上文本层没有覆盖到的要点（若文本层已全则可少给）；\n"
     "- latex_formulas：页面上出现的公式（转 LaTeX，文本层拿不到的也要给）；\n"
     "- figures：页面中的图表；is_diagram=true 表示流程图/原理图/状态机（值得裁剪嵌入导图），"
-    "照片/装饰/校徽一律 is_diagram=false；bbox 为归一化 [x1,y1,x2,y2]（0~1，左上到右下，"
-    "应紧贴图形边缘）。只输出 JSON。"
+    "照片/装饰/校徽一律 is_diagram=false；每张图再标 kind：mechanism（机制/原理图）、flow（流程图）、"
+    "curve（曲线/坐标图）、structure（结构/形态图）、table（表格图）、chart（数据图）、photo（照片）、"
+    "decoration（装饰/校徽/图标）；bbox 为归一化 [x1,y1,x2,y2]（0~1，左上到右下，"
+    "应紧贴图形本身——含坐标轴、图例、图内标注，但不要把幻灯片标题栏、页脚、旁边的正文框进来）。只输出 JSON。"
 )
 
 SEM_LIMIT = 3
 _DISABLE_AFTER = 2  # 无成功先例时，连续 infra 失败达到该次数即整轨降级
+FALLBACK_NOTE = "[图片待人工补充]"   # L4 文本降级卡片上的标记：这一页的图没读到
 _RATE_DISABLE = 5   # 限流（429）累计达到该次数就整轨停下：继续逐页试只会刷日志、每页白等一次重试
 _RATE_RE = re.compile(r"429|rate.?limit|速率|频率|配额", re.I)
 
@@ -88,7 +91,7 @@ def _prompt_for(page: int, tc: SlideCard | None) -> str:
         text_hint = f"（文本层已提取：{tc.title}｜{bullets}）"
     return (
         f"这是第 {page} 页{text_hint}。输出 JSON：{{page:{page}, title, bullets:[..], "
-        "latex_formulas:[..], figures:[{desc, bbox:[x1,y1,x2,y2], is_diagram}]}。"
+        "latex_formulas:[..], figures:[{desc, bbox:[x1,y1,x2,y2], is_diagram, kind}]}。"
     )
 
 
@@ -184,7 +187,7 @@ async def extract_one_page(
                 infra_err = _err_text(e)
 
     if tc:
-        tc.notes = f"{tc.notes} [图片待人工补充]".strip()  # L4：知识不丢，只丢图
+        tc.notes = f"{tc.notes} {FALLBACK_NOTE}".strip()  # L4：知识不丢，只丢图
     trace.append({"layer": 4, "result": "text_fallback"})
     if refused or flagged:
         trace.append({"layer": 5, "result": "queued"})
@@ -239,6 +242,10 @@ async def run_vision_extract(
 
     should_cancel：用户取消时逐页检查，取消后不再发起新的视觉调用（正在飞的那一页收完即停）。
     否则 81 页的视觉轨会在点「取消」之后继续跑几分钟，日志里还在刷后面的页。
+
+    覆盖校验（移植自用户的医学导图工作流：任务页逐页对账，不许静默少页）：首轮跑完后，
+    因临时故障（超时等）回退文本轨的页在模型可用、整轨没降级时补读一轮；结束时还没读到的页
+    逐页报出来。内容被拒和敏感页不重试——它们本来就该走人工确认队列。
     """
     local_ok = bool((await local_vlm.probe(db))["available"]) if db is not None else False
     cloud_ok = bool(load_llm_config(db)["vision"]) if db is not None else False
@@ -251,7 +258,9 @@ async def run_vision_extract(
     mode = routing_mode or local_vlm.get_routing_mode(db)
 
     text_by_page = {c.page: c for c in cards}
+    png_by_page = {int(p.stem.split("_")[-1]): p for p in slide_pngs}
     results: dict[int, VisionSlideCard] = {}
+    outcomes: dict[int, str] = {}   # 页 → 这一轮的结果（ok | text_fallback | queued），覆盖校验按它对账
     state = {"ever_ok": False, "infra": 0, "disabled": "", "queued": 0, "rate": 0}
     sem = asyncio.Semaphore(SEM_LIMIT)
     lock = asyncio.Lock()
@@ -265,6 +274,7 @@ async def run_vision_extract(
                 return   # 已取消：后面的页不再发起视觉调用
             if (vc := _load_cache(course_data_dir, page)) is not None:
                 results[page] = vc
+                outcomes[page] = "ok"
                 return
             vc, trace, outcome = await extract_one_page(
                 db, page, png, text_by_page.get(page), course_id, course_data_dir,
@@ -273,6 +283,7 @@ async def run_vision_extract(
             )
             limited = any(_RATE_RE.search(str(t.get("error") or "")) for t in trace if t.get("error"))
             async with lock:
+                outcomes[page] = "ok" if vc is not None else outcome
                 if limited:
                     state["rate"] += 1
                 if vc is not None:
@@ -296,4 +307,28 @@ async def run_vision_extract(
                 await asyncio.sleep(1.2)   # 被限流时放慢一点，别把后面的页也撞上去
 
     await asyncio.gather(*(one(p) for p in slide_pngs))
+
+    # 覆盖校验：首轮因临时故障回退文本轨的页补读一轮（模型本身可用、整轨没降级、用户没取消才补）
+    if state["ever_ok"] and not state["disabled"] and not (should_cancel is not None and should_cancel()):
+        retry = [p for p in sorted(png_by_page) if outcomes.get(p) == "text_fallback" and p not in results]
+        if retry:
+            if on_log:
+                on_log(
+                    f"视觉轨：{len(retry)} 页首轮没读到（"
+                    + " ".join(f"P{p}" for p in retry[:10]) + ("…" if len(retry) > 10 else "") + "），补读一轮"
+                )
+            for p in retry:
+                if (tc := text_by_page.get(p)) and tc.notes:
+                    tc.notes = tc.notes.replace(FALLBACK_NOTE, "").strip()   # 撤掉上一轮的降级标记；仍读不到会重新标上
+            await asyncio.gather(*(one(png_by_page[p]) for p in retry))
+
+    # 对账：结束时还没读到的页逐页报出来。原先这里没有账——某页视觉提取失败只在它自己的备注里留一句
+    # 「图片待人工补充」，整轨到底读全了没有没人知道。
+    missing = [p for p in sorted(png_by_page) if p not in results]
+    if on_log and missing:
+        on_log(
+            f"视觉轨对账：{len(results)}/{len(png_by_page)} 页有视觉理解；{len(missing)} 页没有（"
+            + " ".join(f"P{p}" for p in missing[:12]) + ("…" if len(missing) > 12 else "") + "），这些页只按文字层处理"
+            + ("，已进人工确认队列" if state["queued"] else "")
+        )
     return results, state["disabled"]

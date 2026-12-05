@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AuditLog, NodeOut } from "@/lib/api";
-import { api, textbookPagesOf } from "@/lib/api";
+import { api, nodeLabel, textbookPagesOf } from "@/lib/api";
 import { LatexText } from "./LatexText";
 import { MasteryBadge, MasteryDot } from "./MasteryBadge";
 import { SourceTag } from "./SourceTag";
@@ -63,12 +63,13 @@ function ChildBlock({
               🖼
             </span>
           ) : null}
-      {node.kind === "point" ? (
-        <span className="mr-1 inline-flex align-middle">
-          <MasteryDot state={node.mastery ?? "unseen"} size={7} />
-        </span>
-      ) : null}
-          <LatexText text={node.title} />
+          {node.kind === "point" ? (
+            <span className="mr-1 inline-flex align-middle">
+              <MasteryDot state={node.mastery ?? "unseen"} size={7} />
+            </span>
+          ) : null}
+          {/* 纯图子节点没有标题：显示「原图」，不留空行 */}
+          <LatexText text={nodeLabel(node)} />
         </span>
         {node.priority === 1 ? (
           <span className="text-xs text-exam" title="高频考点">
@@ -93,7 +94,7 @@ function ChildBlock({
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={api.resourceUrl(courseId, node.image.src)}
-            alt={node.title}
+            alt={nodeLabel(node)}
             className="max-h-72 w-auto rounded border border-line"
             loading="lazy"
           />
@@ -243,7 +244,10 @@ export function NodeDetailCard({
     <article className={`flex h-full flex-col gap-3 overflow-y-auto p-4 ${highlighted ? "animate-pulse" : ""}`}>
       <header>
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-lg font-semibold">{node.title}</h2>
+          <h2 className="text-lg font-semibold">
+            {node.kind === "figure" ? "🖼 " : ""}
+            {nodeLabel(node)}
+          </h2>
           {node.mastery ? <MasteryBadge state={node.mastery} /> : null}
           {isExam ? (
             <span className="rounded border border-exam/40 bg-exam/10 px-1.5 py-0.5 text-xs text-exam">
@@ -289,6 +293,19 @@ export function NodeDetailCard({
       </header>
 
       <AuditTrail logs={nodeLogs} />
+
+      {/* 被选中的节点自己带图时（纯图子节点、或图名节点）：图显示在标题下。原先只有「下属节点」里的图会显示 */}
+      {node.kind === "figure" && node.image && courseId ? (
+        <figure className="rounded-lg border border-line bg-surface p-3">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={api.resourceUrl(courseId, node.image.src)}
+            alt={nodeLabel(node)}
+            className="mx-auto max-h-96 w-auto rounded"
+          />
+          <figcaption className="mt-1 text-center text-xs text-muted">原图嵌入</figcaption>
+        </figure>
+      ) : null}
 
       {bodyText(node) ? (
         <section className="rounded-lg border border-line bg-surface p-3 text-sm leading-relaxed">

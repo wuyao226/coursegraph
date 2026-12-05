@@ -535,6 +535,28 @@ class TestHardeningRound2:
         await llm.chat_vision(None, "slide_extract", "s", "p", [img], ExamFocus)
         assert seen == ["STRONG", "VISION"]
 
+    async def test_chat_vision_says_so_when_thinking_eats_the_budget(self, monkeypatch, tmp_path):
+        """思考型模型的思考 token 计入 max_tokens：预算不够时正文是空的。真机实测 deepseek-flash 给 600 的预算，
+        有的图思考就用掉 600、正文长度 0，一次真实建库里 14 张裁图有 5 张因此「没核验上」——
+        原先报的是一句误导人的「输出解析失败：Expecting value」，现在要说清是预算被思考用光。"""
+        from app.schemas.pipeline import ExamFocus
+        from app.services import llm
+
+        posts = []
+
+        async def fake_post(url, headers, payload):
+            posts.append(payload.get("max_tokens"))
+            return 200, "", {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+
+        monkeypatch.setattr(llm, "_post", fake_post)
+        monkeypatch.setattr(llm, "load_llm_config", lambda db: {
+            "base_url": "http://x", "api_key": "k", "strong": "S", "flash": "F", "vision": "V"})
+        img = tmp_path / "a.png"
+        img.write_bytes(b"not-really-a-png")
+        with pytest.raises(llm.LLMError, match="被思考 token 用光"):
+            await llm.chat_vision(None, "figure_check", "s", "p", [img], ExamFocus, max_tokens=600)
+        assert posts == [600]                                   # 空正文不值得带着错误信息再试一轮
+
 
 class TestHardeningRound3:
     def test_top_level_point_requires_textbook_source(self):

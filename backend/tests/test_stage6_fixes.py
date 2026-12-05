@@ -108,10 +108,16 @@ def test_fit_image_size_keeps_aspect_ratio():
     assert fit_image_size(0, 100) == {"width": 300, "height": 200}
 
 
-def test_xmind_embeds_wide_figure_undistorted(db):
+def test_xmind_embeds_wide_figure_undistorted(db, tmp_path):
     from app.export.xmind import build_xmind
 
-    course = Course(id="c-xmind", name="计算机网络", chapter="第3章", data_dir="/nonexistent")
+    # 图要真的在磁盘上才会被引用：content.json 的 xap: 引用、manifest 的条目、包里的文件三者一致
+    # （图文件不在了就不引用，不留一个 XMind 打开时找不到的资源）
+    from PIL import Image
+
+    (tmp_path / "resources").mkdir(parents=True)
+    Image.new("RGB", (60, 40), "teal").save(tmp_path / "resources" / "ppt_p05_fig1.png")
+    course = Course(id="c-xmind", name="计算机网络", chapter="第3章", data_dir=str(tmp_path))
     chapter = KnowledgeNode(course_id=course.id, title="第3章", kind="chapter")
     db.add_all([course, chapter])
     db.flush()
@@ -124,11 +130,13 @@ def test_xmind_embeds_wide_figure_undistorted(db):
     with zipfile.ZipFile(io.BytesIO(build_xmind(db, course))) as zf:
         content = json.loads(zf.read("content.json"))
         manifest = json.loads(zf.read("manifest.json"))
+        packed = zf.read("resources/ppt_p05_fig1.png")
     # 只有一章：章就是中心主题，图节点是它的直接子节点
     image = content[0]["rootTopic"]["children"]["attached"][0]["image"]
     assert image["src"] == "xap:resources/ppt_p05_fig1.png"
     assert image["width"] == 450 and image["height"] == 281   # 原先是 450×900（被压扁）
     assert "resources/ppt_p05_fig1.png" in manifest["file-entries"]
+    assert packed == (tmp_path / "resources" / "ppt_p05_fig1.png").read_bytes()   # 图片真的进了包
 
 
 # ---------- 急救清单：只收红黄，空态不说「全部已掌握」 ----------

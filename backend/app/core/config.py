@@ -57,6 +57,13 @@ class Settings(BaseSettings):
     strong_supports_vision: bool = False         # 强模型能看图时，语义审计用强模型审原始 slide 图
     textbook_ocr_max_pages: int = 60              # 扫描版教材走云端视觉转录的页数上限（0 = 不限制；MinerU 缺席时兜底）
 
+    # 导图层次感闸门（app/quality/hierarchy.py）：一节明显比手做导图浅时，带着指标再合成一次。
+    # 0 = 只在进度里报告、不回炉（省调用）。
+    hierarchy_repair_rounds: int = 1
+    # 裁图核验（app/pipeline/figure_review.py）：按 VLM 给的坐标框裁完，让视觉模型回看一眼
+    # （完整 / 不带标题栏页脚 / 清晰），不过关的重裁一次，仍不过关的不进导图。关掉 = 裁了就用。
+    figure_review: bool = True
+
     database_url: str = f"sqlite:///{(DATA_DIR / 'zhimai.db').as_posix()}"
     backend_port: int = 8000
 

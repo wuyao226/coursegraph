@@ -72,11 +72,13 @@ def _topic_html(t: dict, resources: dict[str, bytes], cls: str = "") -> str:
     kind = "label" if (t.get("children") or {}).get("attached") and not t.get("image") and len(title) <= 12 else ""
     if t.get("image"):
         kind = "fig"
-    out = [f'<li class="{cls}"><span class="t {kind}">{marks}{title or "（无标题）"}</span>{labels}{note}']
+    # 纯图子节点没有标题（图挂在它所解释的概念之下，和界面上一样显示「原图」）
+    name = title or ("🖼 原图" if t.get("image") else "（无标题）")
+    out = [f'<li class="{cls}"><span class="t {kind}">{marks}{name}</span>{labels}{note}']
     if (img := t.get("image")) and (src := str(img.get("src", "")).removeprefix("xap:")) in resources:
         mime = "image/png" if src.lower().endswith(".png") else "image/jpeg"
         b64 = base64.b64encode(resources[src]).decode()
-        out.append(f'<img class="img" src="data:{mime};base64,{b64}" alt="{title}">')
+        out.append(f'<img class="img" src="data:{mime};base64,{b64}" alt="{name}">')
     for c in (t.get("children") or {}).get("attached", []):
         out.append("<ul>" + _topic_html(c, resources) + "</ul>")
     out.append("</li>")

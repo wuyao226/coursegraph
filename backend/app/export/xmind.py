@@ -51,30 +51,35 @@ def _notes(node: KnowledgeNode) -> dict | None:
     return {"plain": {"content": content}}
 
 
-def _topic(db: Session, node: KnowledgeNode, include_pending: bool, resources: dict) -> dict | None:
+def _topic(db: Session, node: KnowledgeNode, include_pending: bool, resources: dict, data_dir: Path,
+           clean: bool = False) -> dict | None:
+    """clean=True 是纯净版：不带掌握度标记、标签和来源备注——与用户手做的导图同一个样子
+    （手做导图里备注≈0、没有图标/标签）。页码溯源仍在 Web 数据库里，导出纯净版不丢任何东西。"""
     if node.pending_review and not include_pending:
         return None
     mastery = node.mastery.state if node.mastery else "unseen"
 
     markers = []
-    if mid := MASTERY_MARKERS.get(mastery):
-        markers.append({"markerId": mid})
-    if node.priority == 1:
-        markers.append({"markerId": "priority-1"})
+    if not clean:
+        if mid := MASTERY_MARKERS.get(mastery):
+            markers.append({"markerId": mid})
+        if node.priority == 1:
+            markers.append({"markerId": "priority-1"})
 
     labels = []
-    if lab := MASTERY_LABELS.get(mastery):
-        labels.append(lab)
-    labels.extend(l for l in (node.labels or []) if l not in labels)  # 高频考点 / 真题出现 / 课堂强调
-    if node.pending_review:
-        labels.append("⚠ 待人工确认")
+    if not clean:
+        if lab := MASTERY_LABELS.get(mastery):
+            labels.append(lab)
+        labels.extend(l for l in (node.labels or []) if l not in labels)  # 高频考点 / 真题出现 / 课堂强调
+        if node.pending_review:
+            labels.append("⚠ 待人工确认")
 
     children = db.execute(
         select(KnowledgeNode)
         .where(KnowledgeNode.parent_id == node.id)
         .order_by(KnowledgeNode.order_idx)
     ).scalars().all()
-    attached = [t for c in children if (t := _topic(db, c, include_pending, resources))]
+    attached = [t for c in children if (t := _topic(db, c, include_pending, resources, data_dir, clean))]
 
     topic = {
         "id": _uid(),
@@ -88,12 +93,14 @@ def _topic(db: Session, node: KnowledgeNode, include_pending: bool, resources: d
         topic["markers"] = markers
     if labels:
         topic["labels"] = labels
-    if notes := _notes(node):
+    if not clean and (notes := _notes(node)):
         topic["notes"] = notes
-    # 原图嵌入（红线2）：resources/ppt_p05_fig1.png → xap:resources/ppt_p05_fig1.png
-    if node.image and node.image.get("src"):
-        resources[node.image["src"]] = True
-        topic["image"] = {"src": f"xap:{node.image['src']}", **fit_image_size(
+    # 原图嵌入（红线2）：resources/ppt_p05_fig1.png → xap:resources/ppt_p05_fig1.png。
+    # 文件不在磁盘上就不引用：manifest 里列了、包里却没有，XMind 打开时找不到这个资源
+    src = (node.image or {}).get("src")
+    if src and (data_dir / src).is_file():
+        resources[src] = True
+        topic["image"] = {"src": f"xap:{src}", **fit_image_size(
             node.image.get("width"), node.image.get("height")
         )}
     return topic
@@ -123,10 +130,11 @@ def _course_roots(db: Session, course: Course) -> list[KnowledgeNode]:
     ).scalars().all()
 
 
-def _sheet(db: Session, course: Course, include_pending: bool, resources: dict) -> dict:
+def _sheet(db: Session, course: Course, include_pending: bool, resources: dict, data_dir: Path,
+           clean: bool = False) -> dict:
     """一张画布的 content.json 条目。"""
     roots = _course_roots(db, course)
-    topics = [t for r in roots if (t := _topic(db, r, include_pending, resources))]
+    topics = [t for r in roots if (t := _topic(db, r, include_pending, resources, data_dir, clean))]
     single_chapter = topics[0] if len(topics) == 1 and roots[0].kind == "chapter" else None
     if single_chapter is not None:
         # 只有一章：章就是中心主题（与手做导图一样从「第 N 章 …」开始），课程名放到画布标题上
@@ -149,10 +157,17 @@ def _sheet(db: Session, course: Course, include_pending: bool, resources: dict) 
     }
 
 
-def build_xmind(db: Session, course: Course, include_pending: bool = True) -> bytes:
-    """打包当前知识树 + 掌握度快照为 .xmind 字节流（含嵌入图 resources/）。"""
+def build_xmind(db: Session, course: Course, include_pending: bool = True, clean: bool = False) -> bytes:
+    """打包当前知识树 + 掌握度快照为 .xmind 字节流（含嵌入图 resources/）。
+
+    clean=True：纯净版——不带来源备注、掌握度标记和标签，并排除待确认节点（纯净版没有标注它们的手段）。
+    包里的 resources/ 条目、manifest 的 file-entries 和 content.json 里的 xap: 引用一一对应。
+    """
+    if clean:
+        include_pending = False
+    data_dir = Path(course.data_dir)
     resources: dict[str, bool] = {}
-    content = [_sheet(db, course, include_pending, resources)]
+    content = [_sheet(db, course, include_pending, resources, data_dir, clean)]
     metadata = {
         "creator": {"name": "知脉 CourseGraph", "version": "0.1.0"},
         "dataStructureVersion": "2",
@@ -171,9 +186,7 @@ def build_xmind(db: Session, course: Course, include_pending: bool = True) -> by
         zf.writestr("metadata.json", json.dumps(metadata, ensure_ascii=False))
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
         for rel in resources:  # 嵌入原图入包
-            f = Path(course.data_dir) / rel
-            if f.exists():
-                zf.write(f, rel)
+            zf.write(data_dir / rel, rel)
     return buf.getvalue()
 
 

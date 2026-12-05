@@ -117,3 +117,50 @@ def test_quote_punctuation_difference_is_not_fabrication():
     n2 = _node(content="第三次挥手标注「FIN=1、seq=v、ack=u+1」")
     errs2, _ = check_citations(n2, "", "x", None, ppt)
     assert any("引文不属实" in e for e in errs2)
+
+
+# ---------- 图的形态：首选「概念 → 纯图子节点」，图是补充不是替代 ----------
+
+def _fig(title="", ref="FIG1", *children) -> MapNode:
+    return _node(title=title, kind="figure", image_ref=ref, children=list(children))
+
+
+def test_figure_must_pick_an_image_from_the_asset_list():
+    """原先 image_ref 解析不到也照样入库，导图里出现一个点开什么都没有的 🖼：没有选图的 figure 直接判不合格。"""
+    errs = validate_section_map([_fig("握手状态机流程图", ref="")], PPT_PAGES, TOTAL_TB)
+    assert any("图节点没有选 image_ref" in e for e in errs)
+    assert validate_section_map([_fig("握手状态机流程图")], PPT_PAGES, TOTAL_TB) == []       # 图名节点自己带图
+
+
+def test_only_a_figure_with_an_image_may_have_an_empty_title():
+    errs = validate_section_map([_node(title="  ", kind="point")], PPT_PAGES, TOTAL_TB)
+    assert any("节点没有标题" in e for e in errs)
+    errs = validate_section_map([_node(title="", kind="group", children=[_node(title="甲"), _node(title="乙")])],
+                                PPT_PAGES, TOTAL_TB)
+    assert any("节点没有标题" in e for e in errs)
+    concept = _node(children=[_fig("", "FIG1", _node(title="SYN=1, seq=x"))])    # 纯图子节点带一条图注：合法
+    assert validate_section_map([concept], PPT_PAGES, TOTAL_TB) == []
+
+
+def test_bare_image_node_must_hang_under_a_titled_concept():
+    """图里的内容要用文字节点承载，所以纯图子节点不能悬空：不能直接挂在节下面，也不能挂在另一个图节点或没有标题的节点下。"""
+    errs = validate_section_map([_fig()], PPT_PAGES, TOTAL_TB)
+    assert any("纯图节点不能直接挂在节下面" in e for e in errs)
+
+    nested = _node(title="报文段格式图", kind="figure", image_ref="FIG1", children=[_fig()])
+    errs = validate_section_map([nested], PPT_PAGES, TOTAL_TB)
+    assert any("纯图节点必须挂在带标题的概念之下" in e for e in errs)
+
+    orphan = _node(title="", children=[_fig()])                 # 上位节点自己没有标题，图同样没有文字上下文
+    errs = validate_section_map([orphan], PPT_PAGES, TOTAL_TB)
+    assert sum("纯图节点必须挂在带标题的概念之下" in e for e in errs) == 1
+
+
+def test_bare_image_error_is_recorded_on_that_node_only():
+    """节点级待确认：挂错位置的是图节点自己，不连坐它的上位概念。"""
+    from app.pipeline import gate
+
+    ok = _node(children=[_fig()])
+    stray = _fig()
+    by = gate.collect_node_errors([ok, stray], PPT_PAGES, TOTAL_TB)
+    assert set(by) == {id(stray)} and "纯图节点不能直接挂在节下面" in by[id(stray)][0]

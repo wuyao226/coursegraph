@@ -251,6 +251,7 @@ async def test_full_pipeline_e2e(e2e):
     assert db.get(MasteryState, next(n for n in nodes if n.title == "没有拥塞控制").id) is None   # 细节不抽查
 
     # 导出
+    from app.models.entities import IngestEvent
     from app.export.xmind import build_xmind, export_summary
 
     summary = export_summary(db, course)
@@ -276,6 +277,92 @@ async def test_full_pipeline_e2e(e2e):
     assert "resources/ppt_p05_fig1.png" in names            # 原图入包
     dumped = _json.dumps(content, ensure_ascii=False)
     assert "xap:resources/ppt_p05_fig1.png" in dumped       # content.json 引用 xap:
+
+    # 全量终检：入库之后对落库的树再查一遍（图文件、空标题节点、层数）；这棵树是干净的
+    events = db.execute(select(IngestEvent).where(IngestEvent.job_id == job.id)).scalars().all()
+    assert next(ev.data for ev in events if ev.type == "done")["final_check"] == []
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_figures_are_fixed_up_and_the_final_check_runs(e2e, monkeypatch):
+    """解析不到图的 figure 不能原样入库成一个没有图的图（界面上只有一个点开什么都没有的 🖼）：
+    有标题的降为知识点，没标题的连图注一起跳过，建库日志记「入库兜底」。
+    入库之后的全量终检被调用：图文件丢了的有标题图节点按知识点留下，结果进 done 事件和建库日志。"""
+    from pathlib import Path
+
+    from app.models.entities import IngestEvent, MasteryState
+    from app.pipeline import runner
+    from app.quality import final_check
+    from app.schemas.pipeline import AuditResult
+
+    real = fake_chat_json
+
+    def ppt(page):
+        return SourceRef(type="ppt", ppt_page=page)
+
+    async def fake(db, role, system, user, schema, **kw):
+        if role == "audit":
+            return AuditResult(findings=[])
+        if role == "section_synth" and "3.2 TCP三次握手" in user:
+            return SectionMap(section_title="3.2 TCP三次握手", nodes=[
+                MapNode(title="TCP三次握手", kind="point",
+                        sources=[ppt(5), SourceRef(type="textbook", chapter="第3章", start_page=215, end_page=216)],
+                        children=[
+                            MapNode(title="握手状态机流程图", kind="figure", image_ref="FIG1", sources=[ppt(5)]),  # 在图资产清单里
+                            MapNode(title="报文段格式图", kind="figure", image_ref="FIG9", sources=[ppt(5)]),     # 不在 → 降为知识点
+                            MapNode(title="", kind="figure", image_ref="FIG8", sources=[ppt(5)], children=[
+                                MapNode(title="图注：SYN=1", kind="extension", sources=[ppt(5)]),
+                            ]),                                                                            # 不在 → 连图注跳过
+                        ]),
+            ])
+        return await real(db, role, system, user, schema, **kw)
+
+    seen: dict = {}
+    real_rebuild, real_check = runner._rebuild_nodes, final_check.check_course
+
+    def rebuild_then_lose_the_file(db_, course_, chapter_name, results, *a, **kw):
+        real_rebuild(db_, course_, chapter_name, results, *a, **kw)
+        row = next(n for n in db_.query(KnowledgeNode) if n.title == "握手状态机流程图")
+        seen["inserted"] = (row.kind, row.image["src"])
+        (Path(course_.data_dir) / row.image["src"]).unlink()        # 入库之后图文件丢失
+
+    def check(db_, course_):
+        seen["checked_course"] = course_.id
+        return real_check(db_, course_)
+
+    for mod in ("app.pipeline.aligner", "app.pipeline.synthesizer", "app.agents.audit"):
+        monkeypatch.setattr(f"{mod}.chat_json", fake)
+    monkeypatch.setattr(runner, "_rebuild_nodes", rebuild_then_lose_the_file)
+    monkeypatch.setattr(final_check, "check_course", check)
+    await runner._run(e2e[2].id)
+
+    db, course, job = e2e
+    db.expire_all()
+    job = db.get(IngestJob, job.id)
+    assert job.status == "done", job.error
+    assert seen["inserted"] == ("figure", "resources/ppt_p05_fig1.png")   # 引用得到的图节点带着原图入库
+
+    nodes = db.execute(select(KnowledgeNode)).scalars().all()
+    by_title = {n.title: n for n in nodes}
+    downgraded = by_title["报文段格式图"]
+    assert downgraded.kind == "point" and downgraded.image is None
+    assert downgraded.parent_id == by_title["TCP三次握手"].id and db.get(MasteryState, downgraded.id) is not None
+    assert "图注：SYN=1" not in by_title                                    # 没标题的纯图子节点连图注一起跳过
+    assert not any(n.kind == "figure" for n in nodes)                      # 第三个的图文件被删：终检也按知识点留下
+    lost = by_title["握手状态机流程图"]
+    assert lost.kind == "point" and lost.image is None and db.get(MasteryState, lost.id) is not None
+
+    events = db.execute(
+        select(IngestEvent).where(IngestEvent.job_id == job.id).order_by(IngestEvent.id)
+    ).scalars().all()
+    logs = [ev.data["message"] for ev in events if ev.type == "log"]
+    fixup = next(m for m in logs if m.startswith("入库兜底：2 个图节点引用不到图"))
+    assert "「报文段格式图」引用的图（FIG9）不在本节图资产里，已按知识点入库" in fixup
+    assert "一个没有标题的图节点（FIG8）解析不到图，已连同 1 个图注跳过" in fixup
+    reported = "图节点「握手状态机流程图」的图文件不存在（resources/ppt_p05_fig1.png），已按知识点入库"
+    assert seen["checked_course"] == course.id
+    assert f"全量终检：发现 1 处问题 —— {reported}" in logs
+    assert next(ev.data for ev in events if ev.type == "done")["final_check"] == [reported]
 
 
 @pytest.mark.asyncio
@@ -400,3 +487,249 @@ async def test_quiz_loop_e2e(e2e):
     assert result["judge"]["reteach_analogy"]
     db.expire_all()
     assert db.get(MasteryState, node.id).state == "reviewing"
+
+
+# ---------- 层次感闸门：太浅的节回炉一次（移植自用户的医学导图工作流） ----------
+
+def _flat_udp() -> SectionMap:
+    """3.1 节的「一步到底」版：6 个知识点各平铺 5 条细节（36 个节点，够得上闸门），溯源合法。"""
+    return SectionMap(section_title="3.1 UDP", nodes=[
+        MapNode(
+            title=f"平铺概念{i}", kind="point",
+            sources=[SourceRef(type="ppt", ppt_page=2),
+                     SourceRef(type="textbook", chapter="第3章", start_page=200)],
+            children=[MapNode(title=f"事实{i}-{j}", kind="extension", sources=[SourceRef(type="ppt", ppt_page=2)])
+                      for j in range(5)],
+        )
+        for i in range(6)
+    ])
+
+
+def _deep_udp(bad_page: bool = False) -> SectionMap:
+    """3.1 节的加深版：6 层满树。bad_page=True 时在顶层埋一处越界页码（没过硬闸门，不能采用）。"""
+    def build(layer: int) -> list[MapNode]:
+        if layer == 6:
+            return [MapNode(title=f"细节6-{i}", kind="extension", sources=[SourceRef(type="ppt", ppt_page=2)])
+                    for i in range(2)]
+        return [
+            MapNode(
+                title=f"概念{layer}-{i}", kind="point",
+                sources=[SourceRef(type="ppt", ppt_page=99999 if (bad_page and layer == 1 and i == 0) else 2)]
+                + ([SourceRef(type="textbook", chapter="第3章", start_page=200)] if layer == 1 else []),
+                children=build(layer + 1),
+            )
+            for i in range(2)
+        ]
+    return SectionMap(section_title="3.1 UDP", nodes=build(1))
+
+
+async def _run_with_hierarchy_fake(monkeypatch, e2e, deep: SectionMap):
+    """3.1 节首答是平铺版，层次回炉时给指定的加深版；其余角色与 3.2 节沿用默认 mock，审计无发现。"""
+    from app.models.entities import IngestEvent
+    from app.pipeline.runner import _run
+    from app.schemas.pipeline import AuditResult
+
+    async def fake(db, role, system, user, schema, **kw):
+        if role == "audit":
+            return AuditResult(findings=[])
+        if role == "section_synth" and "3.1 UDP" in user:
+            return deep if "层次太浅" in user else _flat_udp()
+        return await fake_chat_json(db, role, system, user, schema, **kw)
+
+    for mod in ("app.pipeline.aligner", "app.pipeline.synthesizer", "app.agents.audit"):
+        monkeypatch.setattr(f"{mod}.chat_json", fake)
+    await _run(e2e[2].id)
+    db, _, job = e2e
+    db.expire_all()
+    events = db.execute(
+        select(IngestEvent).where(IngestEvent.job_id == job.id).order_by(IngestEvent.id)
+    ).scalars().all()
+    return db, db.get(IngestJob, job.id), events
+
+
+@pytest.mark.asyncio
+async def test_shallow_section_is_resynthesized_and_the_deeper_version_wins(e2e, monkeypatch):
+    """3.1 节首答一步到底 → 层次闸门带着指标回炉 → 加深版过硬闸门且确实更深 → 入库的是加深版。"""
+    db, job, events = await _run_with_hierarchy_fake(monkeypatch, e2e, _deep_udp())
+    assert job.status == "done", job.error
+    titles = {n.title for n in db.execute(select(KnowledgeNode)).scalars().all()}
+    assert "概念5-0" in titles and "平铺概念0" not in titles
+    gate_stage = next(s for s in job.stages if s["key"] == "gate")
+    assert "层次回炉 1 节、仍偏浅 0 节" in gate_stage["detail"]
+    repair = [ev.data for ev in events
+              if ev.type == "alignment" and ev.data["section"] == "3.1 UDP" and ev.data.get("status") == "repair"]
+    assert any("层次偏浅" in d["detail"] for d in repair)            # 实时进度里说得出为什么回炉
+    done = next(ev.data for ev in events if ev.type == "done")
+    assert done["hierarchy"] == {"deepened": 1, "shallow": 0}
+
+
+@pytest.mark.asyncio
+async def test_deepened_version_that_fails_the_hard_gate_is_rejected(e2e, monkeypatch):
+    """加深版里有一处越界页码（没过硬闸门）→ 不采用，保留回炉前过了闸门的版本，并如实记「仍偏浅」。"""
+    db, job, events = await _run_with_hierarchy_fake(monkeypatch, e2e, _deep_udp(bad_page=True))
+    assert job.status == "done", job.error
+    titles = {n.title for n in db.execute(select(KnowledgeNode)).scalars().all()}
+    assert "平铺概念0" in titles and "概念5-0" not in titles
+    gate_stage = next(s for s in job.stages if s["key"] == "gate")
+    assert "层次回炉 0 节、仍偏浅 1 节" in gate_stage["detail"]
+    assert any(ev.type == "log" and "层次仍偏浅" in ev.data["message"] for ev in events)
+    done = next(ev.data for ev in events if ev.type == "done")
+    assert done["hierarchy"] == {"deepened": 0, "shallow": 1}
+
+
+@pytest.mark.asyncio
+async def test_truncated_deepening_retry_falls_back_to_the_compact_prompt(e2e, monkeypatch):
+    """真机实测：加深后的输出更长，3.4 三次握手回炉时输出被截断、解析失败，这一节就停在比回炉前还浅的首答上。
+    回炉遇到截断要和首答一样换精简提示再来一次（层数不变、只减并列数量），而不是直接放弃。"""
+    from app.models.entities import IngestEvent
+    from app.pipeline import runner
+    from app.schemas.pipeline import AuditResult
+    from app.services import llm
+
+    deep, truncated = _deep_udp(), 0
+
+    async def fake(db, role, system, user, schema, **kw):
+        if role == "audit":
+            return AuditResult(findings=[])
+        if role == "section_synth" and "3.1 UDP" in user:
+            if "层次太浅" not in user:
+                return _flat_udp()
+            if "输出体积限制" not in user:                  # 第一次回炉：输出过长被截断
+                raise llm.LLMError("模型输出解析失败（角色 section_synth，3 轮）：Expecting ',' delimiter")
+            return deep
+        return await fake_chat_json(db, role, system, user, schema, **kw)
+
+    for mod in ("app.pipeline.aligner", "app.pipeline.synthesizer", "app.agents.audit"):
+        monkeypatch.setattr(f"{mod}.chat_json", fake)
+    await runner._run(e2e[2].id)
+    db, _, job = e2e
+    db.expire_all()
+    job = db.get(IngestJob, job.id)
+    assert job.status == "done", job.error
+    titles = {n.title for n in db.execute(select(KnowledgeNode)).scalars().all()}
+    assert "概念5-0" in titles and "平铺概念0" not in titles          # 精简重试的加深版被采用
+    events = db.execute(
+        select(IngestEvent).where(IngestEvent.job_id == job.id).order_by(IngestEvent.id)
+    ).scalars().all()
+    retry = [ev.data["detail"] for ev in events
+             if ev.type == "alignment" and ev.data["section"] == "3.1 UDP" and ev.data.get("status") == "repair"]
+    assert any("精简输出重试" in d for d in retry)                   # 实时进度里看得到为什么重试
+    assert not any(ev.type == "log" and "层次回炉未成功" in ev.data["message"] for ev in events)
+    assert next(ev.data for ev in events if ev.type == "done")["hierarchy"] == {"deepened": 1, "shallow": 0}
+
+
+# ---------- 提取阶段：裁图核验的接线（app/pipeline/figure_review.py） ----------
+
+async def _no_local_model(db):
+    return {"available": False, "models": []}
+
+
+async def _no_ocr(*args, **kw):
+    return 0
+
+
+def _wire_vision_track(monkeypatch, tmp_path, verdicts: dict[str, str | None]) -> list[str]:
+    """把渲染轨接上假视觉模型：P5 上有三张值得裁的图（流程图 / 曲线 / 机制图）和一张装饰图。
+    每张非装饰图裁出来后交给核验；verdicts 是「图的描述 → 核验结论」（None = 没有可用的视觉模型）。
+    返回核验看过的裁图描述（按先后）。裁剪、路由参数和计数走的都是真实代码。"""
+    from PIL import Image
+
+    from app.pipeline import figure_review
+    from app.schemas.pipeline import FigureCheck, VisionFigure, VisionSlideCard
+    from app.services import llm
+
+    png = tmp_path / "slides" / "slide_05.png"
+    png.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 300), "white").save(png)
+    reviewed: list[str] = []
+
+    async def extract(db, slide_pngs, cards, course_data_dir, **kw):
+        return {5: VisionSlideCard(page=5, bullets=["视觉要点"], figures=[
+            VisionFigure(desc="握手流程图", bbox=[0.2, 0.2, 0.8, 0.7], kind="flow"),
+            VisionFigure(desc="校徽", bbox=[0.0, 0.0, 0.1, 0.1], kind="decoration"),        # 装饰：不裁
+            VisionFigure(desc="窗口曲线", bbox=[0.1, 0.6, 0.5, 0.9], kind="curve"),
+            VisionFigure(desc="拥塞机制图", bbox=[0.5, 0.1, 0.9, 0.4], kind="mechanism"),
+        ])}, ""
+
+    async def review(db, crop_png, desc="", **kw):
+        reviewed.append(desc)
+        verdict = verdicts[desc]
+        return None if verdict is None else FigureCheck(verdict=verdict, reason="" if verdict == "ok" else "示意")
+
+    real_cfg = llm.load_llm_config
+    monkeypatch.setattr("app.pipeline.runner.renderer.render_slides", lambda *a, **k: [png])
+    monkeypatch.setattr(llm, "load_llm_config", lambda db: {**real_cfg(db), "vision": "fake-vlm"})   # 只改视觉这一项
+    monkeypatch.setattr("app.services.local_vlm.probe", _no_local_model)
+    monkeypatch.setattr("app.pipeline.textbook.ocr_hard_pages", _no_ocr)                             # 不去碰真实的转录
+    monkeypatch.setattr("app.pipeline.extract_vision.run_vision_extract", extract)
+    monkeypatch.setattr(figure_review, "review_crop", review)
+    return reviewed
+
+
+def _crops(course) -> list[str]:
+    from pathlib import Path
+
+    return sorted(p.name for p in (Path(course.data_dir) / "resources").glob("ppt_p05_crop*.png"))
+
+
+@pytest.mark.asyncio
+async def test_cropped_figures_go_through_review_and_the_tally_is_reported(e2e, monkeypatch, tmp_path):
+    """VLM 给的坐标框裁出来的图先让视觉模型回看：通过 / 丢弃 / 没核验上各是多少，写进「逐页提取」的完成详情；
+    被丢弃的裁图不进图资产清单，文件留在 resources/ 里备查；装饰图不裁。"""
+    from app.models.entities import IngestEvent
+    from app.pipeline import runner
+
+    reviewed = _wire_vision_track(monkeypatch, tmp_path,
+                                  {"握手流程图": "ok", "窗口曲线": "drop", "拥塞机制图": None})
+    await runner._run(e2e[2].id)
+    db, course, job = e2e
+    db.expire_all()
+    job = db.get(IngestJob, job.id)
+    assert job.status == "done", job.error
+    assert reviewed == ["握手流程图", "窗口曲线", "拥塞机制图"]      # 装饰图没裁，也就没送核验
+    assert _crops(course) == ["ppt_p05_crop1.png", "ppt_p05_crop2.png", "ppt_p05_crop3.png"]   # 丢弃的也留着备查
+    stage = next(s for s in job.stages if s["key"] == "extract")
+    assert stage["detail"].endswith("图资产 3 张 · 裁图核验 1 张通过、1 张丢弃、1 张没核验上")   # 嵌入图 1 + 通过 1 + 没核验上 1
+    logs = [ev.data["message"] for ev in db.execute(
+        select(IngestEvent).where(IngestEvent.job_id == job.id)).scalars().all() if ev.type == "log"]
+    assert any("P5 的裁图核验未通过（示意），不嵌进导图，图里的内容仍由文字节点承载" in m for m in logs)
+
+
+@pytest.mark.asyncio
+async def test_figure_review_can_be_switched_off(e2e, monkeypatch, tmp_path):
+    """FIGURE_REVIEW=false：裁了就用，不调核验，完成详情里也没有核验的账。"""
+    from app.pipeline import runner
+
+    reviewed = _wire_vision_track(monkeypatch, tmp_path,
+                                  {"握手流程图": "drop", "窗口曲线": "drop", "拥塞机制图": "drop"})
+    monkeypatch.setattr(runner.env_settings, "figure_review", False)
+    await runner._run(e2e[2].id)
+    db, course, job = e2e
+    db.expire_all()
+    job = db.get(IngestJob, job.id)
+    assert job.status == "done", job.error
+    assert reviewed == [] and len(_crops(course)) == 3
+    stage = next(s for s in job.stages if s["key"] == "extract")
+    assert stage["detail"].endswith("图资产 4 张") and "裁图核验" not in stage["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_reviewer_that_rejects_every_crop_is_called_out(e2e, monkeypatch, tmp_path):
+    """核验模型把所有裁图都判废（真机实测过：提示词稍一改动，本地 3B 模型就对每张图都判不合格）：
+    除了逐张的丢弃日志，还要有一条提示说清多半是核验模型的问题、以及怎么办。"""
+    from app.models.entities import IngestEvent
+    from app.pipeline import runner
+
+    _wire_vision_track(monkeypatch, tmp_path, {"握手流程图": "drop", "窗口曲线": "drop", "拥塞机制图": "drop"})
+    await runner._run(e2e[2].id)
+    db, course, job = e2e
+    db.expire_all()
+    job = db.get(IngestJob, job.id)
+    assert job.status == "done", job.error
+    logs = [ev.data["message"] for ev in db.execute(
+        select(IngestEvent).where(IngestEvent.job_id == job.id)).scalars().all() if ev.type == "log"]
+    assert sum("裁图核验未通过" in m for m in logs) == 3                        # 逐张的丢弃日志
+    hint = next(m for m in logs if "没有一张通过核验" in m)
+    assert "3 张裁图" in hint and "换视觉模型" in hint and "FIGURE_REVIEW=false" in hint
+    stage = next(s for s in job.stages if s["key"] == "extract")
+    assert stage["detail"].endswith("图资产 1 张 · 裁图核验 0 张通过、3 张丢弃")   # 只剩嵌入图直提的那一张

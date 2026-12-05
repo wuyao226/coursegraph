@@ -7,6 +7,10 @@
 鲁棒性原则（实测总结）：
 - 导图靠层次：分类标签分组、知识点是一条完整的陈述、细节逐层往下挂（synthesizer.py）；不成立的标签
   （少于两个子节点）由代码收拢并记日志，不为这个回炉；
+- 层次不够深有程序化闸门（quality/hierarchy.py）：一节明显比用户手做的导图浅，就带着指标回炉一轮，
+  新版要「过硬闸门且确实更深」才采用；仍偏浅的如实记日志、照常放行，不放宽判定线；
+- 图是补充不是替代：裁图先让视觉模型回看（figure_review.py），不过关的不进图资产清单；引用不到图的
+  图节点入库时降为知识点或跳过；入库之后全量终检（quality/final_check.py）再看一遍落库的树；
 - 待人工确认是**节点级**的——只标真正过不了闸门的节点，不因一处出错把整节拖下水；
 - 粗对齐的区间要过教材目录闸门：与节编号的目录范围完全不重叠时先回炉一次、仍不行按目录校正，
   并在实时对齐里如实显示（aligner.py）；
@@ -27,7 +31,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.agents.audit import parse_chapter_label
-from app.core.config import CACHE_DIR
+from app.core.config import CACHE_DIR, settings as env_settings
 from app.core.database import SessionLocal
 from app.models.entities import (
     Course,
@@ -43,6 +47,7 @@ from app.pipeline import gate, outline_tree, pdf_track, pptx_track, renderer, te
 from app.pipeline.aligner import align_sections, sections_from_plans, sections_from_toc
 from app.schemas.pipeline import MapNode, SectionMap
 from app.pipeline.synthesizer import synthesize_section
+from app.quality.hierarchy import hierarchy_issues, hierarchy_penalty
 from app.services.llm import LLMError, fallback_cursor, fallbacks_after
 
 STAGES: list[dict] = [
@@ -301,6 +306,15 @@ async def _run(job_id: str) -> None:
                     ctx.emit("log", {"message": f"视觉模型不可用，已降级为文本轨：{disabled[:140]}"})
                 png_by_page = {int(p.stem.split("_")[-1]): p for p in slide_pngs}
                 slide_png_by_page = png_by_page
+                from app.pipeline import sensitive
+                from app.pipeline.figure_review import verified_crop
+
+                routing = dict(  # 裁图核验与逐页提取同一个路由口径
+                    db=db, routing_mode=local_vlm.get_routing_mode(db),
+                    local_available=local_ok, cloud_vision=cloud_ok,
+                    on_log=lambda m: ctx.emit("log", {"message": m}),
+                )
+                crop_stat = {"kept": 0, "dropped": 0, "unverified": 0}
                 for page, vc in sorted(vision_cards.items()):
                     tc = next(c for c in cards if c.page == page)
                     tc.bullets = (tc.bullets + [b for b in vc.bullets if b not in tc.bullets])[:40]
@@ -308,19 +322,47 @@ async def _run(job_id: str) -> None:
                         if f not in tc.bullets:
                             tc.bullets.append(f if f.startswith("$") else f"${f}$")
                     crop_i = 0  # VLM 归一化 bbox → Pillow 裁剪（PLAN 难题1 兜底方案；嵌入图直提为主力）
+                    page_sensitive = False
                     for fig in vc.figures:
-                        if not fig.is_diagram or len(fig.bbox) != 4:
+                        if not fig.is_diagram or len(fig.bbox) != 4 or fig.kind == "decoration":
                             continue
+                        if not crop_i:  # 这一页第一张要裁的图：先问预筛，敏感页的裁图只许本地模型看
+                            page_sensitive, _ = sensitive.prescreen_slide(
+                                png_by_page[page], f"{tc.title} {' '.join(tc.bullets)} {tc.notes}")
                         crop_i += 1
-                        if fa := renderer.crop_figure(
-                            png_by_page[page], tuple(fig.bbox),
-                            Path(course.data_dir) / "resources" / f"ppt_p{page:02d}_crop{crop_i}.png",
-                            page=page,
-                        ):
-                            fa.desc = fig.desc
+                        out_png = Path(course.data_dir) / "resources" / f"ppt_p{page:02d}_crop{crop_i}.png"
+                        if env_settings.figure_review:
+                            # 裁完让视觉模型回看一眼（完整 / 干净 / 清晰），不过关的重裁一次，仍不过关的不进导图
+                            fa = await verified_crop(
+                                png_by_page[page], fig.bbox, out_png, page,
+                                desc=fig.desc, kind=fig.kind, sensitive=page_sensitive, **routing,
+                            )
+                            if fa is None:
+                                crop_stat["dropped"] += 1
+                            elif fa.verified:
+                                crop_stat["kept"] += 1
+                            else:
+                                crop_stat["unverified"] += 1
+                        else:
+                            fa = renderer.crop_figure(png_by_page[page], tuple(fig.bbox), out_png, page=page)
+                            if fa:
+                                fa.desc, fa.kind = fig.desc, fig.kind
+                        if fa:
                             figure_assets.append(fa)
+                crop_note = (
+                    f" · 裁图核验 {crop_stat['kept']} 张通过、{crop_stat['dropped']} 张丢弃"
+                    + (f"、{crop_stat['unverified']} 张没核验上" if crop_stat["unverified"] else "")
+                    if env_settings.figure_review and sum(crop_stat.values()) else ""
+                )
+                if crop_stat["dropped"] >= 3 and not crop_stat["kept"]:
+                    # 真机实测过：提示词稍一改动，本地 3B 模型就把每一张图都判成要重裁。全军覆没多半是核验模型的问题
+                    ctx.emit("log", {"message": (
+                        f"⚠ 本次 {crop_stat['dropped']} 张裁图没有一张通过核验：多半是核验用的视觉模型不适合这个任务，"
+                        "不是图都不能用。可在设置里换视觉模型，或关掉裁图核验（FIGURE_REVIEW=false）后重建"
+                    )})
                 ctx.stage("extract", "done",
-                          f"{len(cards)} 页（视觉轨 {len(vision_cards)} 页）→ {len(plans)} 个初步节 · 图资产 {len(figure_assets)} 张", 100)
+                          f"{len(cards)} 页（视觉轨 {len(vision_cards)} 页）→ {len(plans)} 个初步节 · 图资产 {len(figure_assets)} 张"
+                          + crop_note, 100)
             else:
                 ctx.emit("log", {"message": (
                     "未配置可用的视觉模型（云端 VLM / 本地 Ollama）" if not (cloud_ok or local_ok)
@@ -426,6 +468,7 @@ async def _run(job_id: str) -> None:
         sem = asyncio.Semaphore(SEM_LIMIT)
         done_count = 0
         lock = asyncio.Lock()
+        hier = {"deepened": 0, "shallow": 0}   # 层次闸门：回炉后确实加深的节数 / 结束时仍偏浅的节数
 
         async def one_section(section) -> None:
             nonlocal done_count
@@ -499,6 +542,66 @@ async def _run(job_id: str) -> None:
                             ctx.emit("alignment", {"section": section.title, "textbook": "", "status": "pending",
                                                    "detail": f"{len(node_errors)} 个节点回炉后仍未过闸门，已标记待人工确认"})
 
+                    # 层次感闸门（移植自用户的医学导图工作流：程序化指标不过，就带着指标打回）。
+                    # 硬闸门管的是「对不对」（溯源、引文、上限），这里管的是「够不够深」：一节比手做导图
+                    # 明显浅时，把指标和「哪几个知识点一步到底」告诉模型再合成一次。
+                    # 新版要同时满足「过硬闸门」和「层次确实更好」才替换（原版本来就没过硬闸门的除外：
+                    # 修正确性错误优先）；替换后节点级错误随之清空。这一轮失败不影响已经过闸门的版本。
+                    for _ in range(max(0, env_settings.hierarchy_repair_rounds)):
+                        issues = hierarchy_issues(sm.nodes, section.title)
+                        if not issues:
+                            break
+                        ctx.emit("alignment", {"section": section.title, "textbook": "", "status": "repair",
+                                               "detail": f"层次偏浅（{len(issues)} 项），回炉加深…"})
+                        ctx.emit("log", {"message": f"层次闸门 · {section.title}：" + "；".join(i[:70] for i in issues[:3])})
+
+                        async def deepen(errors: list[str]) -> SectionMap:
+                            """带着层次问题回炉。加深后的输出更长、更容易被截断（真机实测 3.4 三次握手回炉时
+                            解析失败，这一节就停在比回炉前还浅的首答上）：截断了就换精简提示再来一次——
+                            层数不变，只减并列的数量。"""
+                            try:
+                                return await synthesize_section(
+                                    db, job.chapter_name, section, sec_cards, course.data_dir,
+                                    sec_assets=sec_assets, repair_errors=errors, chapter_label=label,
+                                )
+                            except LLMError as e:
+                                if "解析失败" not in str(e):
+                                    raise
+                                ctx.emit("alignment", {"section": section.title, "textbook": "", "status": "repair",
+                                                       "detail": "回炉加深的输出过长未闭合，改用精简输出重试…"})
+                                return await synthesize_section(
+                                    db, job.chapter_name, section, sec_cards, course.data_dir,
+                                    sec_assets=sec_assets, repair_errors=errors, chapter_label=label, compact=True,
+                                )
+
+                        try:
+                            sm3 = await deepen(issues)
+                            _tidy(ctx, section.title, sm3.nodes)
+                            gate.normalize_chapter_labels(sm3.nodes, label)
+                            needs_audit3: list[str] = []
+                            hard_left = gate.validate_section_map(
+                                sm3.nodes, sec_pages, tb_total, textbook_text, needs_audit3,
+                                tb_pages_map, tb_range, ppt_text_map, require_textbook_source=need_tb,
+                            )
+                            better = hierarchy_penalty(sm3.nodes) < hierarchy_penalty(sm.nodes)
+                            if not hard_left and (better or node_errors):
+                                sm, needs_audit, node_errors = sm3, needs_audit3, {}
+                                if better:
+                                    async with lock:
+                                        hier["deepened"] += 1
+                                continue
+                        except LLMError as e:
+                            ctx.emit("log", {"message": f"层次回炉未成功（{section.title}）：{str(e)[:100]}；保留回炉前的版本"})
+                        break   # 没被采用：不再重试，带着原版往下走
+                    still_shallow = len(hierarchy_issues(sm.nodes, section.title))
+                    if still_shallow:
+                        async with lock:
+                            hier["shallow"] += 1
+                        ctx.emit("log", {"message": (
+                            f"层次仍偏浅（{section.title}）：回炉后还有 {still_shallow} 项达不到手做导图的参照，已放行"
+                            "（scripts/content_depth.py --sections 可看逐节数字）"
+                        )})
+
                     # 语义审计（强模型，独立证据通道）→ 直改 → 局部重过闸门；硬闸门失败节点不送审
                     skip = gate.flagged_titles(sm.nodes, node_errors)
                     logs, audit_pending = [], []
@@ -566,10 +669,14 @@ async def _run(job_id: str) -> None:
         learn_total = _count_nodes(results)
         flagged_total = sum(len(r.node_errors) for r in results)
         topic_note = f" / {len(outline)} 个结构主题" if outline else ""
+        hier_note = (
+            f" / 层次回炉 {hier['deepened']} 节、仍偏浅 {hier['shallow']} 节"
+            if hier["deepened"] or hier["shallow"] else ""
+        )
         ctx.stage("synthesize", "done", f"{len(sections)} 节合成完成{topic_note}", 100)
         ctx.stage("gate", "done",
                   f"确定性通过 {learn_total - flagged_total} / 审计改写 {len(audit_logs_all)} / 待人工 {flagged_total}"
-                  + (f" / 失败节 {len(section_errors)}" if section_errors else ""),
+                  + (f" / 失败节 {len(section_errors)}" if section_errors else "") + hier_note,
                   100)
 
         # 变更日志批量入库（PLAN §4.3：节点、前后、理由、证据页码）
@@ -580,9 +687,25 @@ async def _run(job_id: str) -> None:
 
         # ---------- ⑥ 入库 + 可选增强 ----------
         ctx.stage("export", "running", "知识树入库…", 50)
-        _rebuild_nodes(db, course, job.chapter_name, results, outline)
+        fixups: list[str] = []
+        _rebuild_nodes(db, course, job.chapter_name, results, outline, fixups=fixups)
         course.chapter = job.chapter_name
         db.commit()
+        if fixups:
+            ctx.emit("log", {"message": (
+                f"入库兜底：{len(fixups)} 个图节点引用不到图 —— " + "；".join(fixups[:3]) + ("…" if len(fixups) > 3 else "")
+            )})
+        # 全量终检（移植自用户的医学导图工作流）：入库之后对落库的树再看一遍——图文件在不在、
+        # 空标题节点挂得对不对、层数和子节点数有没有超限。能安全修的已修，其余标成待人工确认。
+        from app.quality.final_check import check_course
+
+        final_issues = check_course(db, course)
+        db.commit()
+        if final_issues:
+            ctx.emit("log", {"message": (
+                f"全量终检：发现 {len(final_issues)} 处问题 —— " + "；".join(i[:60] for i in final_issues[:3])
+                + ("…" if len(final_issues) > 3 else "")
+            )})
         # 可选增强（P4）：录音挂载与考点加权互不依赖——两次模型调用并发跑，再依次回写
         audio_plan, exam_plan = await asyncio.gather(
             _plan_audio(db, course, transcript), _plan_exam(db, job, course), return_exceptions=True,
@@ -619,6 +742,8 @@ async def _run(job_id: str) -> None:
             "sections": len(sections), "pending": flagged_total,
             "rewrites": len(audit_logs_all), "nodes": learn_total,
             "failed_sections": section_errors[:5],
+            "hierarchy": {"deepened": hier["deepened"], "shallow": hier["shallow"]},
+            "final_check": final_issues[:10],
             "message": "建库完成，进入学习工作台",
         })
     except Exception as e:  # noqa: BLE001
@@ -783,12 +908,15 @@ def _rebuild_nodes(
     chapter_name: str,
     results: list[SectionResult],
     outline: list | None = None,
+    fixups: list[str] | None = None,
 ) -> None:
     """章 →（节 → 主题）→ 知识点入库；同名章替换，其余章保留。待人工确认按节点级错误落库。
 
     outline 为 None 时保持原来的两层结构（章 → 节）；给了结构骨架就按「章 → 节 → 主题 → 小节」
     入库（节节点只是结构层，不参与闸门/审计）。
+    fixups：入库时做的兜底（引用不到图的图节点被降级/跳过）记在这里，调用方写进建库日志。
     """
+    fixups = fixups if fixups is not None else []
     roots = db.execute(
         select(KnowledgeNode).where(
             KnowledgeNode.course_id == course.id, KnowledgeNode.parent_id.is_(None)
@@ -806,7 +934,7 @@ def _rebuild_nodes(
 
     if outline is None:
         for idx, res in enumerate(results):
-            _insert_section_result(db, course, chapter.id, idx, res)
+            _insert_section_result(db, course, chapter.id, idx, res, fixups=fixups)
         return
 
     # 对齐后的节和初步节不是一一对应：对齐模型会把相邻的两个初步节并成一节，也会把一节拆成两节。
@@ -870,11 +998,11 @@ def _rebuild_nodes(
             for r in owned:
                 if _same_title(r.section_title, item.title):
                     # 这个节就是本节点：知识点直接挂在它下面，不再套一层同名的子节点
-                    _insert_children(db, course.id, node.id, r.sm.nodes, r.asset_by_ref, r.node_errors)
+                    _insert_children(db, course.id, node.id, r.sm.nodes, r.asset_by_ref, r.node_errors, fixups)
                 else:
                     extra.append(r)   # 并进来的节 / 从这里拆出去的节：作为它的子节点
             for si, res in enumerate(extra):
-                _insert_section_result(db, course, node.id, si, res, display=_display_title)
+                _insert_section_result(db, course, node.id, si, res, display=_display_title, fixups=fixups)
             idx += 1 + len(extra)
             created += 1 + len(extra)
             # 子结构的序号接在「并进来的节」后面，免得两边都从 0 开始、排序时交错
@@ -884,12 +1012,12 @@ def _rebuild_nodes(
     top = walk(outline, chapter.id, 0)
     # 哪个结构节点都放不下的节（课件页跨了两个节）：留在章下面，别丢内容
     for i, res in enumerate(anchored.get(None, [])):
-        _insert_section_result(db, course, chapter.id, top + i, res, display=_display_title)
+        _insert_section_result(db, course, chapter.id, top + i, res, display=_display_title, fixups=fixups)
 
 
 def _insert_section_result(
     db: Session, course: Course, parent_id: str, order_idx: int, res: SectionResult,
-    display=None,
+    display=None, fixups: list[str] | None = None,
 ) -> None:
     failed = bool(res.section_error)
     title = display(res.section_title) if display else res.section_title
@@ -902,7 +1030,7 @@ def _insert_section_result(
     )
     db.add(section)
     db.flush()
-    _insert_children(db, course.id, section.id, res.sm.nodes, res.asset_by_ref, res.node_errors)
+    _insert_children(db, course.id, section.id, res.sm.nodes, res.asset_by_ref, res.node_errors, fixups)
 
 
 def _insert_children(
@@ -912,20 +1040,32 @@ def _insert_children(
     nodes: list[MapNode],
     asset_by_ref: dict | None,
     node_errors: dict[str, list[str]],
+    fixups: list[str] | None = None,
 ) -> None:
     asset_by_ref = asset_by_ref or {}
+    fixups = fixups if fixups is not None else []
     for i, n in enumerate(nodes):
         image = None
         if n.kind == "figure" and n.image_ref in asset_by_ref:  # 引用必须存在于本节图清单
             a = asset_by_ref[n.image_ref]
             image = {"src": a.rel_path, "width": a.width, "height": a.height}
+        kind = n.kind
+        if kind == "figure" and image is None:
+            # 引用不到图的「图节点」不能原样入库成一个没有图的图（界面上只有一个 🖼 图标、点开什么都没有）：
+            # 有标题的降为知识点，内容还在；连标题都没有的纯图子节点连同图注一起跳过，不留无源之水
+            if (n.title or "").strip():
+                kind = "point"
+                fixups.append(f"「{n.title.strip()[:30]}」引用的图（{n.image_ref or '未选'}）不在本节图资产里，已按知识点入库")
+            else:
+                fixups.append(f"一个没有标题的图节点（{n.image_ref or '未选图'}）解析不到图，已连同 {len(n.children)} 个图注跳过")
+                continue
         own_errors = node_errors.get(id(n), [])[:8]
         row = KnowledgeNode(
             course_id=course_id,
             parent_id=parent_id,
             order_idx=i,
             title=n.title,
-            kind=n.kind,
+            kind=kind,
             content=n.content,
             sources=[s.model_dump(exclude_none=True) for s in n.sources],
             priority=n.priority,
@@ -936,7 +1076,7 @@ def _insert_children(
         )
         db.add(row)
         db.flush()
-        if n.kind == "point":
+        if kind == "point":
             db.add(MasteryState(node_id=row.id))
         if n.children:
-            _insert_children(db, course_id, row.id, n.children, asset_by_ref, node_errors)
+            _insert_children(db, course_id, row.id, n.children, asset_by_ref, node_errors, fixups)

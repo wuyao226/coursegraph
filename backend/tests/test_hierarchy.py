@@ -568,6 +568,93 @@ async def test_synthesis_example_is_valid_json_with_real_pages(tmp_path, monkeyp
         assert rule in seen["system"], rule
 
 
+async def _run_synth(monkeypatch, tmp_path, *, assets=None, **kw) -> dict:
+    """跑一次合成（模型是假的，只留下提示词）；教材页缓存按 P5~7 准备好。"""
+    from app.pipeline import synthesizer
+    from app.schemas.pipeline import SlideCard
+
+    pages = tmp_path / "textbook" / "pages"
+    pages.mkdir(parents=True, exist_ok=True)
+    for p in (5, 6, 7):
+        (pages / f"page_{p:04d}.txt").write_text(f"--- [PAGE {p}] ---\n教材第 {p} 页", encoding="utf-8")
+    seen: dict = {}
+
+    async def fake(db, role, system, user, schema, **_):
+        seen["system"], seen["user"] = system, user
+        return SectionMap(section_title="3.2 用户数据报协议 UDP", nodes=[])
+
+    monkeypatch.setattr(synthesizer, "chat_json", fake)
+    section = AlignedSection(title="3.2 用户数据报协议 UDP", slide_pages=[6, 7], textbook_start=5, textbook_end=7)
+    await synthesizer.synthesize_section(
+        None, "第3章", section, [SlideCard(page=6, title="UDP")], str(tmp_path),
+        sec_assets=assets, chapter_label="第3章", **kw,
+    )
+    return seen
+
+
+def _example(user: str) -> SectionMap:
+    raw = user.split("## 输出示例", 1)[1].split("\n输出格式同示例", 1)[0]
+    return SectionMap.model_validate(json.loads(raw[raw.index("{"): raw.rindex("}") + 1]))
+
+
+async def test_synthesis_example_shows_the_figure_as_a_bare_image_child(tmp_path, monkeypatch):
+    """示例里的图是形态 A：所解释的概念 → 纯图子节点（title 留空 + image_ref）→ 图注。
+    这和用户手做的导图、和 XMind 自己写出来的结构一致；模型是照抄示例的。
+    示例自己必须过硬闸门——否则模型照抄出来的整节都不合格。本节没有图资产时示例里不出现图节点。"""
+    from app.pipeline import gate
+    from app.pipeline.renderer import FigureAsset
+
+    asset = FigureAsset(rel_path="resources/ppt_p06_crop1.png", page=6, width=420, height=300, origin="crop",
+                        desc="UDP 首部格式", kind="table")
+    seen = await _run_synth(monkeypatch, tmp_path, assets=[asset])
+    assert "- FIG1: 第6页的表格图（420×300，UDP 首部格式）" in seen["user"]      # 清单带上图类型，模型知道这是表格图
+    assert "首选：图作为它所解释的概念的子节点" in seen["system"] and "title 留空" in seen["system"]
+
+    sm = _example(seen["user"])
+    assert gate.validate_section_map(sm.nodes, {6, 7}, 400, section_tb_range=(5, 7)) == []
+
+    def walk(n, parent):
+        yield n, parent
+        for c in n.children:
+            yield from walk(c, n)
+
+    figures = [(n, p) for top in sm.nodes for n, p in walk(top, None) if n.kind == "figure"]
+    assert len(figures) == 1
+    fig, parent = figures[0]
+    assert fig.title == "" and fig.image_ref == "FIG1"
+    assert parent.kind == "point" and parent.title                            # 挂在带标题的概念之下，不是悬在节这一层
+    assert [c.kind for c in fig.children] == ["extension"] and "图注" in fig.children[0].title
+
+    seen = await _run_synth(monkeypatch, tmp_path)
+    assert "本节无已提取的图资产：不要创建 figure 节点" in seen["user"]
+    assert all(n.kind != "figure" for top in _example(seen["user"]).nodes for n, _ in walk(top, None))
+
+
+async def test_compact_retry_trims_breadth_not_depth(tmp_path, monkeypatch):
+    """输出被截断时的精简重试：只减并列的数量，不压层次。
+    旧提示词写着「节以下不超过 4 层」，和「大多数分支分到第 4~6 层」的目标打架。"""
+    seen = await _run_synth(monkeypatch, tmp_path, compact=True)
+    assert "不超过 4 层" not in seen["system"] + seen["user"]
+    assert "不要压层次" in seen["user"] and "层数保持不变" in seen["user"] and "只减少并列的数量" in seen["user"]
+    assert "输出体积限制" not in (await _run_synth(monkeypatch, tmp_path))["user"]     # 正常调用不带这段
+
+
+async def test_synth_prompt_carries_the_layering_rules(tmp_path, monkeypatch):
+    """合成提示词里的分层写法：每个概念先想有哪些方面、方面做分类标签；小主题不许一步到底；
+    标签占比有下限也有上限（防堆标签）；子节点 ≥6 分组、≥8 不允许；单链是正常形态。"""
+    system = (await _run_synth(monkeypatch, tmp_path))["system"]
+    for rule in (
+        "定义 / 特点 / 原因 / 机制 / 组成 / 条件 / 步骤 / 表现 / 例子 / 比较 / 注意",
+        "小主题必须继续细分，不许一步到底",
+        "分类标签占全部节点的 3%~7% 为宜",
+        "同一节点有 6 个以上子节点时就按方面分组，8 个以上不允许",
+        "单链（多限定的定义、机制链、推导）是正常形态",
+        "实在找不到贴切的方面名时才平铺，不要硬造空标签",
+        "大多数分支要分到第 4~6 层",
+    ):
+        assert rule in system, rule
+
+
 def test_emphasis_node_title_is_cut_at_a_punctuation_mark():
     """录音挂载的「课堂强调」节点：导图上只看得到标题，不能把一句话拦腰截断（全文在 content 里）。"""
     from app.pipeline.audio_track import _short

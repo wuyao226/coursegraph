@@ -4,6 +4,7 @@
   cd backend && .venv/Scripts/python scripts/content_depth.py                     # 全部课程（读数据库）
   cd backend && .venv/Scripts/python scripts/content_depth.py <课程id>…
   cd backend && .venv/Scripts/python scripts/content_depth.py --xmind <文件.xmind> [--xmind …]
+  cd backend && .venv/Scripts/python scripts/content_depth.py --sections [--brief]  # 逐节形态 + 层次闸门判定
 
 量的对象是「节以下」的全部节点（数据库里节下面的子树；.xmind 里第一层分支下面的子树），
 与用户手做的参考导图对照（2026-11-28 实测《第五章 细胞的内膜系统与囊泡转运》，163 个节点）：
@@ -24,89 +25,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-# 参考导图的形态（见文件头）。脚本会同时打印它，方便逐项对照。
-REFERENCE = {
-    "节以下节点数": 157,
-    "最深层数": 7,
-    "平均深度": 3.36,
-    "第 3 层及更深": 0.68,
-    "第 4 层及更深": 0.44,
-    "有下级的节点占比": 0.39,
-    "平均下级数": 2.4,
-    "标题 ≤ 8 字占比": 0.58,
-    "标题 > 15 字占比": 0.24,
-    "标题带冒号占比": 0.01,
-}
-
-# 旧风格残留：标题里的归类前缀词（新规则要求归类交给分类标签，标题只写内容本身）
-PREFIX_TITLE = (
-    "机制：", "定义：", "核心定义：", "拓展：", "缺陷拓展：", "对比拓展：", "补充：", "对照：", "教材补充：",
-    "分步拆解：", "考点拓展：", "分类框架：", "作用特点：", "要点：",
-)
-
-
-def shape(children_of, roots, kind_of=None, title_of=lambda n: n) -> dict:
-    """children_of(id) → 子节点 id 列表；roots → 各节的根。量的是节**以下**的全部节点（不含节本身），
-    层号从 1 起（节的直接子节点是第 1 层）。返回形态指标（比例都是 0~1 的小数）。"""
-    per_layer: Counter[int] = Counter()
-    widths: Counter[int] = Counter()
-    lens: Counter[str] = Counter()
-    prefixed = 0
-    kinds: Counter[str] = Counter()
-    single_child = 0
-    colon = 0
-    stack = [(kid, 1) for rid in roots for kid in children_of(rid)]
-    while stack:
-        nid, layer = stack.pop()
-        per_layer[layer] += 1
-        title = (title_of(nid) or "").strip()
-        n = len(title)
-        if n == 0:
-            lens["图节点（无标题）"] += 1
-        elif n <= 8:
-            lens["≤8 字"] += 1
-        elif n <= 15:
-            lens["9~15 字"] += 1
-        else:
-            lens[">15 字"] += 1
-        if any(title.startswith(p) for p in PREFIX_TITLE):
-            prefixed += 1
-        if "：" in title or ":" in title:
-            colon += 1
-        if kind_of:
-            kinds[kind_of(nid)] += 1
-        kids = children_of(nid)
-        if kids:
-            widths[len(kids)] += 1
-            if len(kids) == 1:
-                single_child += 1
-        stack.extend((k, layer + 1) for k in kids)
-
-    total = sum(per_layer.values())
-    parents = sum(widths.values())
-    if not total:
-        return {"节以下节点数": 0}
-    deep3 = sum(c for layer, c in per_layer.items() if layer >= 3) / total
-    deep4 = sum(c for layer, c in per_layer.items() if layer >= 4) / total
-    titled = sum(v for k, v in lens.items() if k != "图节点（无标题）")
-    return {
-        "节以下节点数": total,
-        "最深层数": max(per_layer),
-        "平均深度": round(sum(layer * c for layer, c in per_layer.items()) / total, 2),
-        "第 3 层及更深": round(deep3, 2),
-        "第 4 层及更深": round(deep4, 2),
-        "有下级的节点占比": round(parents / total, 2),
-        "平均下级数": round(sum(k * v for k, v in widths.items()) / parents, 1) if parents else 0.0,
-        "标题 ≤ 8 字占比": round(lens["≤8 字"] / titled, 2) if titled else 0.0,
-        "标题 > 15 字占比": round(lens[">15 字"] / titled, 2) if titled else 0.0,
-        "每层节点数": dict(sorted(per_layer.items())),
-        "下级数分布": dict(sorted(widths.items())),
-        "只有一个下级的节点": single_child,
-        "标题带前缀词": prefixed,
-        "带冒号的标题": colon,
-        "标题带冒号占比": round(colon / total, 2),
-        "节点类型": dict(sorted(kinds.items())),
-    }
+# 量法、参照数字和「明显低于参考」的判定线只有一份，放在 app/quality/hierarchy.py：
+# 建库流水线的层次感闸门和这个脚本用的是同一把尺子。
+from app.quality import hierarchy
+from app.quality.hierarchy import PREFIX_TITLE, REFERENCE, shape  # noqa: E402,F401  （F401：再导出给测试）
 
 
 def course_shape(db, course) -> dict:
@@ -192,11 +114,54 @@ def print_report(name: str, s: dict, verbose: bool = True) -> None:
     print()
 
 
+def section_shapes(db, course) -> list[tuple[str, dict, list[str]]]:
+    """逐节形态 + 层次闸门会报的问题：[(节标题, 指标, 问题清单)]。
+
+    课级汇总会掩盖问题：样板课整体看最深 6 层、第 3 层及更深占 80%，逐节看却有 7/8 个节不到参照。
+    建库时的回炉是按节判的，所以调阈值、看回炉效果都要看这张表。
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from app.models.entities import KnowledgeNode
+
+    nodes = db.execute(select(KnowledgeNode).where(KnowledgeNode.course_id == course.id)).scalars().all()
+    kids: dict[str | None, list] = {}
+    for n in sorted(nodes, key=lambda x: x.order_idx):
+        kids.setdefault(n.parent_id, []).append(n)
+    chapter_ids = {n.id for n in nodes if n.kind == "chapter"}
+    sections = [n for n in nodes if n.kind == "section" and n.parent_id in chapter_ids]
+    out = []
+    for s in sections or kids.get(None, []):
+        def conv(row):
+            return SimpleNamespace(title=row.title, kind=row.kind,
+                                   children=[conv(c) for c in kids.get(row.id, [])])
+        sub = [conv(c) for c in kids.get(s.id, [])]
+        out.append((s.title, hierarchy.section_shape(sub), hierarchy.hierarchy_issues(sub, s.title)))
+    return out
+
+
+def print_sections(name: str, rows: list[tuple[str, dict, list[str]]]) -> None:
+    print(f"── {name} · 逐节 ──")
+    print(f"  {'节':<26}{'节点':>5}{'最深':>5}{'平均':>6}{'≥3层':>7}{'≥4层':>7}{'有下级':>8}  层次闸门")
+    for title, s, issues in rows:
+        if not s.get("节以下节点数"):
+            continue
+        print(
+            f"  {title[:24]:<26}{s['节以下节点数']:>5}{s['最深层数']:>5}{s['平均深度']:>6}"
+            f"{s['第 3 层及更深']:>7.0%}{s['第 4 层及更深']:>7.0%}{s['有下级的节点占比']:>8.0%}  "
+            + ("达标" if not issues else f"偏浅 {len(issues)} 项")
+        )
+    print()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="导图形态统计（层次感）：读数据库或 .xmind 文件，不调模型")
     ap.add_argument("course_ids", nargs="*", help="课程 id；不给（且没有 --xmind）就统计全部课程")
     ap.add_argument("--xmind", action="append", default=[], help=".xmind 文件路径，可重复")
     ap.add_argument("--brief", action="store_true", help="只打印对照表，不打印分布")
+    ap.add_argument("--sections", action="store_true", help="逐节打印形态，并标出层次闸门会判偏浅的节")
     args = ap.parse_args()
 
     for p in args.xmind:
@@ -219,6 +184,8 @@ def main() -> int:
                 return 2
         for course in courses:
             print_report(course.name, course_shape(db, course), verbose=not args.brief)
+            if args.sections:
+                print_sections(course.name, section_shapes(db, course))
     finally:
         db.close()
     return 0

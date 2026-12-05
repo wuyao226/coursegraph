@@ -258,13 +258,16 @@ def convert_ppt_to_pptx(ppt_path: str, pptx_path: str) -> str:
 
 @dataclass
 class FigureAsset:
-    """一张可嵌入的图（嵌入原图或 bbox 裁剪图），相对 course data_dir。"""
+    """一张可嵌入的图（嵌入原图或 bbox 裁剪图），相对 course data dir。"""
     rel_path: str                 # resources/ppt_p05_fig1.png
     page: int
     width: int
     height: int
     origin: str = "embedded"      # embedded | crop
     desc: str = ""                # VLM 对图的描述（合成 prompt 用）
+    kind: str = ""                # VLM 给的图类型（mechanism / curve / structure / flow / table / chart / photo / decoration）
+    verified: bool = True         # 裁图核验是否通过：嵌入原图直提、或没开核验时视为通过
+    review_note: str = ""         # 核验留下的说明（重裁过、哪里不合格）
 
 
 def extract_embedded_images(pptx_path: str, course_data_dir: str) -> list[FigureAsset]:
