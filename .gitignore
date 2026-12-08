@@ -27,6 +27,7 @@ backend/.cache/
 backend/samples/_render/
 backend/samples/*.wav
 frontend/generated-*/
+generated-images/
 
 # 桌面版打包产物与本地测试数据
 backend/dist/
