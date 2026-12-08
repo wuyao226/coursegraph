@@ -503,6 +503,15 @@ def _upload(c, tmp_path, **files):
 def test_hybrid_build_survives_cloud_outage(isolated_app, tmp_path, monkeypatch):
     """断网场景（验收 3）：混合档 + 云端连不上（单测禁网）→ 文本推理回退本地，建库照常完成并留日志。"""
     c, S = isolated_app
+    # CI 环境没有 .env：显式配置一个「连不上」的云端，才能覆盖「已配置但不可达 → 熔断」分支；
+    # 未配置 key 属于 LLMNotConfigured，按设计只回退、不熔断。
+    monkeypatch.setattr(llm, "load_llm_config", lambda db=None: {
+        "base_url": "https://cloud-unreachable.invalid",
+        "api_key": "test-key",
+        "strong": "test-strong",
+        "flash": "test-flash",
+        "vision": "test-vision",
+    })
     monkeypatch.setattr(llm, "_BACKOFF", (0, 0, 0))
     monkeypatch.setattr(local_vlm, "chat_text_local", _fake_local)
     monkeypatch.setattr("app.pipeline.runner.renderer.render_slides", lambda *a, **k: None)
