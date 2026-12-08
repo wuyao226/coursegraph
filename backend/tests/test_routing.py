@@ -529,7 +529,8 @@ def test_hybrid_build_survives_cloud_outage(isolated_app, tmp_path, monkeypatch)
         select(IngestEvent).where(IngestEvent.job_id == job_id, IngestEvent.type == "log")).scalars()]
     db.close()
     assert any("云端模型不可达，已改用本地文本模型" in m for m in logs)
-    assert any("熔断" in m for m in logs)  # 第一节之后走的是熔断直连本地
+    # 合成是 3 路并发：两节的云端调用可能同时越过熔断检查，日志里不保证出现「熔断」字样。
+    # 熔断状态由下方 routing-status 断言直接验证，不依赖日志文本。
 
     status = c.get("/api/settings/routing-status").json()
     assert status["routing_mode"] == "hybrid" and status["fallback"]["recent"] >= 3

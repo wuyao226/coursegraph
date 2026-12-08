@@ -53,7 +53,7 @@ class TestDeidentify:
 
 class TestFiveLayerRouting:
     @pytest.mark.asyncio
-    async def test_cloud_reject_falls_to_local_then_queue(self, tmp_path, monkeypatch):
+    async def test_cloud_reject_falls_to_local_then_queue(self, tmp_path, monkeypatch, db):
         """普通页：云端拒绝 → 本地不可用 → 文本降级 + 入队（L0→L3→L4→L5）。"""
         from app.models.entities import SensitiveSlide
         from app.pipeline import extract_vision as ev
@@ -73,24 +73,16 @@ class TestFiveLayerRouting:
         png = _png(d / "slide_01.png", color=(30, 30, 30))  # 深色图：预筛不命中，先走云端
         tc = SlideCard(page=1, title="脉管系统", bullets=["股动脉走行"], notes="")
 
-        from app.core.database import SessionLocal
-
-        db = SessionLocal()
-        try:
-            vc, trace, outcome = await ev.extract_one_page(
-                db, 1, png, tc, "c1", str(d), job_id="j1", routing_mode="cloud_first",
-                local_available=True, cloud_vision=True,
-            )
-            results = [t["result"] for t in trace]
-            assert vc is None and outcome == "text_fallback"   # 非内容问题：降级但不进队列
-            assert "cloud" in results and "local" in results and "text_fallback" in results
-            assert "[图片待人工补充]" in tc.notes                 # L4 标记
-            rows = db.query(SensitiveSlide).filter(SensitiveSlide.course_id == "c1").all()
-            assert rows == []                                    # 配置/引擎故障 ≠ 敏感内容，不刷队列
-        finally:
-            db.query(SensitiveSlide).filter(SensitiveSlide.course_id == "c1").delete()
-            db.commit()
-            db.close()
+        vc, trace, outcome = await ev.extract_one_page(
+            db, 1, png, tc, "c1", str(d), job_id="j1", routing_mode="cloud_first",
+            local_available=True, cloud_vision=True,
+        )
+        results = [t["result"] for t in trace]
+        assert vc is None and outcome == "text_fallback"   # 非内容问题：降级但不进队列
+        assert "cloud" in results and "local" in results and "text_fallback" in results
+        assert "[图片待人工补充]" in tc.notes                 # L4 标记
+        rows = db.query(SensitiveSlide).filter(SensitiveSlide.course_id == "c1").all()
+        assert rows == []                                    # 配置/引擎故障 ≠ 敏感内容，不刷队列
 
     @pytest.mark.asyncio
     async def test_local_success_skips_cloud(self, tmp_path, monkeypatch):
